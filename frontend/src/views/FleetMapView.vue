@@ -244,7 +244,44 @@ onBeforeUnmount(() => {
   .map-stage{min-height:58vh}
   .unlocated-panel{max-height:260px;border-top:1px solid var(--fleet-map-border);border-left:0}
 }
-@media (max-width:640px){.map-dashboard{gap:16px;padding:var(--ui-dashboard-header-padding-block) var(--ui-dashboard-header-padding-inline)}.map-command-deck{align-items:stretch;flex-direction:column}.map-status-strip{width:100%;overflow-x:auto}.summary-card{flex:1 0 auto;justify-content:center;padding:0 10px}.map-command-actions{justify-content:space-between;padding:10px 0 0;border-top:1px solid var(--fleet-map-border);border-left:0}.map-legend{right:12px;left:12px}}
+@media (max-width:720px) {
+  .map-dashboard {
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .map-dashboard-copy .ui-dashboard-description { display: none; }
+  .map-command-deck {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .map-status-strip {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .summary-card {
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 4px;
+    height: auto;
+    min-height: 44px;
+    padding: 5px 2px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  .summary-dot { display: none; }
+  .summary-label { font-size: 11px; }
+  .map-command-actions {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding: 0;
+    border-left: 0;
+  }
+  .map-legend { right: 12px; left: 12px; }
+}
 /* Theme tokens keep the map a part of the application, not a dark island. */
 .fleet-map-view {
   --fleet-map-bg: radial-gradient(circle at 48% 45%, #f8fbff 0, #eaf2fa 52%, #dce8f4 100%);

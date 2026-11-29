@@ -361,6 +361,10 @@ function getStatusLabel(status: string): string {
   min-width: 0;
 }
 
+.title-group {
+  min-width: 0;
+}
+
 /* 双层呼吸脉冲指示灯 (Dual-ring Status Pulse) */
 .status-pulse {
   width: 8.5px;
@@ -490,6 +494,47 @@ function getStatusLabel(status: string): string {
     color var(--duration-fast, 120ms) ease;
   white-space: nowrap;
   vertical-align: middle;
+}
+
+@media (max-width: 720px) {
+  .card-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) fit-content(52%);
+    align-items: start;
+    gap: 2px 8px;
+  }
+
+  .identity-left,
+  .title-group,
+  .name-row {
+    display: contents;
+  }
+
+  .status-pulse {
+    grid-area: 1 / 1;
+    margin-top: 8px;
+  }
+
+  .host-name {
+    grid-area: 1 / 2;
+  }
+
+  .host-meta-badge {
+    grid-area: 2 / 2 / 3 / -1;
+  }
+
+  .host-name,
+  .host-meta-badge {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .badges-right {
+    grid-area: 1 / 3;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
 }
 
 .chip-svg {

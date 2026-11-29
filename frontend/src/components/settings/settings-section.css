@@ -70,11 +70,31 @@
 
 @media (max-width: 768px) {
   .section-heading {
-    flex-direction: column;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .section-heading > :first-child {
+    flex: 1 1 11rem;
+    min-width: 0;
+  }
+
+  .section-heading h3 {
+    font-size: 18px;
+  }
+
+  .section-heading p {
+    margin-top: 3px;
+  }
+
+  .section-actions {
+    justify-content: flex-start;
   }
 
   .settings-section {
-    padding: 14px;
+    gap: 12px;
+    padding: 12px;
   }
 
   :deep(.mobile-hidden) {

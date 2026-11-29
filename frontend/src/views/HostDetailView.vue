@@ -447,4 +447,40 @@ onUnmounted(() => {
     grid-column: span 2;
   }
 }
+
+@media (max-width: 720px) {
+  .metrics-item,
+  .metrics-bar > :deep(.metrics-bar-item) {
+    min-width: 0;
+    padding: 8px 10px;
+  }
+
+  .metrics-bar > :deep(.metrics-bar-item) {
+    gap: 4px;
+  }
+
+  .metrics-bar > .metrics-item:last-child {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .telemetry-lines {
+    min-height: 0;
+    flex: 1 1 auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  .tl-value {
+    display: flex;
+  }
+
+  .tl-amount,
+  .tl-unit {
+    min-width: 0;
+  }
+}
 </style>

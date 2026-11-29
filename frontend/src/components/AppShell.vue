@@ -475,14 +475,26 @@ function logout() {
     font-size: 17px;
   }
 
+  .ops-topbar-left:has(.ops-host-tags) .ops-topbar-kicker {
+    display: none;
+  }
+
+  .ops-topbar-title-row:has(.ops-host-tags) .ops-topbar-title {
+    overflow-wrap: anywhere;
+  }
+
   .ops-host-tags {
     gap: 4px;
   }
 
   .ops-host-tags :deep(.el-tag) {
+    max-width: 100%;
     font-size: 11px;
-    height: 20px;
+    height: auto;
+    min-height: 20px;
     padding: 0 5px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .ops-content {

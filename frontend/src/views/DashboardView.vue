@@ -36,7 +36,7 @@
         <button
           class="runtime-readout runtime-readout--updates"
           type="button"
-          @click="router.push({ name: 'apps', query: { status: 'updatable' } })"
+        @click="router.push({ name: 'apps', query: { status: 'updatable' } })"
         >
           <span class="runtime-icon"><Download :size="18" /></span>
           <span class="runtime-label">{{ t('dashboard.updatableImages') }}</span>
@@ -366,39 +366,56 @@ function handleRenewSuccess() {
 
 @media (max-width: 720px) {
   .overview-dashboard {
-    grid-template-columns: 1fr;
-    gap: 16px;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    gap: 8px;
     padding: var(--ui-dashboard-header-padding-block) var(--ui-dashboard-header-padding-inline);
   }
 
-  .fleet-health-readout {
-    padding: 14px 0 0;
-    border-top: 1px solid var(--ui-dashboard-line);
-    border-left: 0;
+  .overview-copy .ui-dashboard-description,
+  .fleet-health-readout,
+  .runtime-icon,
+  .runtime-readout small {
+    display: none;
   }
 
   .runtime-readouts {
     grid-column: auto;
   }
 
+  .runtime-readout {
+    min-height: 58px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-content: center;
+    justify-items: center;
+    gap: 4px;
+    padding: 8px 4px;
+    text-align: center;
+  }
+
+  .runtime-label {
+    grid-column: 1;
+    overflow: visible;
+    white-space: normal;
+  }
+
+  .runtime-readout strong {
+    grid-column: 1;
+    grid-row: 2;
+    font-size: 20px;
+  }
+
+  .runtime-readout--updates .runtime-label {
+    color: var(--accent-blue);
+  }
+
+  .runtime-readout--updates:focus-visible {
+    outline-offset: -2px;
+  }
+
   .host-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 460px) {
-  .runtime-readouts {
-    grid-template-columns: 1fr;
-  }
-
-  .runtime-readout,
-  .runtime-readout:first-child {
-    border-top: 1px solid var(--ui-dashboard-line);
-    border-left: 0;
-  }
-
-  .runtime-readout:first-child {
-    border-top: 0;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

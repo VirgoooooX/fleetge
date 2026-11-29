@@ -18,7 +18,11 @@
               :aria-label="t('apps.searchPlaceholder')"
               class="search-input"
               clearable
-            />
+            >
+              <template #prefix>
+                <el-icon><Search /></el-icon>
+              </template>
+            </el-input>
           </div>
 
           <el-select v-model="filterHost" class="filter-select" :aria-label="t('apps.filter.allHosts')" :placeholder="t('apps.filter.allHosts')">
@@ -627,6 +631,10 @@ onBeforeUnmount(() => listRequest?.abort());
   min-width: 0;
 }
 
+.search-input :deep(.el-input__prefix) {
+  display: none;
+}
+
 .filter-select {
   width: 140px;
 }
@@ -898,22 +906,34 @@ onBeforeUnmount(() => listRequest?.abort());
 
 @media (max-width: 720px) {
   .apps-dashboard {
+    --apps-control-height: 40px;
+    min-height: 0;
+    gap: 8px;
     padding: var(--ui-dashboard-header-padding-block) var(--ui-dashboard-header-padding-inline);
+  }
+
+  .apps-dashboard-copy .ui-dashboard-description,
+  .operation-group-icon {
+    display: none;
+  }
+
+  .search-input :deep(.el-input__prefix) {
+    display: flex;
   }
 
   .apps-operation-deck {
     width: 100%;
     justify-self: stretch;
+    gap: 8px;
   }
 
   .apps-primary-actions {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
     align-items: stretch;
   }
 
-  .operation-cluster--search,
   .operation-cluster--view {
-    width: 100%;
+    grid-column: 1 / -1;
   }
 
   .filter-select {
@@ -921,33 +941,36 @@ onBeforeUnmount(() => listRequest?.abort());
   }
 
   .view-action {
-    min-width: 0;
-    padding: 0 10px;
+    height: 100%;
+    padding: 0 4px;
   }
 
   .apps-secondary-actions {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
+    flex-wrap: wrap;
+    gap: 0;
   }
 
   .apps-status-tabs {
-    width: 100%;
+    display: flex;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    height: auto;
+    gap: 0 4px;
+    overflow: visible;
+  }
+
+  .app-status-tab {
+    flex: 1 0 auto;
+    width: auto;
+    height: 36px;
+  }
+
+  .app-status-tab:focus-visible {
+    outline-offset: -2px;
   }
 
   .checkbox-filters {
-    grid-column: 2;
-    margin-left: 0;
-    justify-self: end;
-  }
-}
-
-@media (max-width: 520px) {
-  .operation-cluster--view {
-    gap: 6px;
-  }
-
-  .view-action {
-    padding: 0 7px;
+    margin-left: auto;
   }
 }
 @media (prefers-reduced-motion: reduce) {

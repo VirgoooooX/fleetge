@@ -76,6 +76,13 @@
   white-space: nowrap;
 }
 
+@media (max-width: 720px) {
+  .ui-dashboard-surface {
+    --ui-dashboard-header-padding-block: 12px;
+    --ui-dashboard-header-padding-inline: 12px;
+  }
+}
+
 .ui-section-kicker {
   color: var(--accent-blue);
   font-size: 13px;
