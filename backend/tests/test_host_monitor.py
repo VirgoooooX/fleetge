@@ -526,6 +526,42 @@ class HostMonitorTests(unittest.TestCase):
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
 
+    def test_international_egress_outage_suppresses_offline_when_all_peers_unreachable(self):
+        async def exercise():
+            with patch.object(
+                self.manager,
+                "_probe_direct_once",
+                AsyncMock(return_value=hm.DirectProbeResult(ok=True, http_status=200, latency_ms=120, boot_id="boot-oc")),
+            ):
+                await self.manager.probe_host("oc-chicago")
+                await self.manager.probe_host("lightlayer-la")
+
+            fail_res = hm.DirectProbeResult(ok=False, failed_stage="tcp", tcp_ok=False, error="ConnectTimeout")
+            with (
+                patch.object(self.manager, "_probe_direct_once", AsyncMock(return_value=fail_res)),
+                patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
+                patch.object(
+                    self.manager,
+                    "_call_peer_probe",
+                    AsyncMock(side_effect=httpx.ConnectTimeout("timeout")),
+                ),
+            ):
+                # Domestic canary ok, but overseas peer probe itself timed out and no other public host is ok
+                s_suppressed = await self.manager.probe_host("oc-chicago", public_ok_hint={"ok": False})
+                self.assertEqual(s_suppressed.state, "online")
+                self.assertEqual(self._outbox_rows(), [])
+
+                # If another public host IS reachable in the same sweep, do NOT suppress
+                s_offline = await self.manager.probe_host("oc-chicago", public_ok_hint={"ok": True})
+                self.assertEqual(s_offline.state, "offline")
+                rows = self._outbox_rows()
+                self.assertEqual(len(rows), 1)
+                payload = json.loads(rows[0].payload)
+                self.assertRegex(payload["content"], r"\[\d{2}:\d{2}\]$")
+
+        with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
+            asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

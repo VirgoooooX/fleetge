@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from sqlmodel import Session, select
@@ -125,6 +126,15 @@ def _format_duration(seconds: float | int | None) -> str:
     if minutes and not days:
         parts.append(f"{minutes} 分钟")
     return " ".join(parts) if parts else "不足 1 分钟"
+
+
+def _format_local_hhmm(dt: datetime) -> str:
+    tz_name = os.environ.get("TZ", "Asia/Shanghai").strip() or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=8))
+    return as_utc(dt).astimezone(tz).strftime("%H:%M")
 
 
 def _parse_agent_endpoint(agent_url: str | None) -> tuple[str, int, Literal["http", "https"]] | None:
@@ -587,6 +597,7 @@ class HostMonitorManager:
             candidates.append(candidate)
 
         peers_tried: list[str] = []
+        peers_unreachable: list[str] = []
         any_answered = False
         for peer in candidates[:2]:
             peers_tried.append(peer.host_id)
@@ -600,9 +611,12 @@ class HostMonitorManager:
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 404:
                     logger.debug("Peer %s does not support /api/agent/peer-probe yet", peer.host_id)
+                else:
+                    peers_unreachable.append(peer.host_id)
                 continue
             except Exception as exc:
                 logger.debug("Peer probe via %s failed: %s", peer.host_id, exc)
+                peers_unreachable.append(peer.host_id)
                 continue
 
             any_answered = True
@@ -615,6 +629,7 @@ class HostMonitorManager:
                     "peer_http_status": result.get("http_status"),
                     "peer_upstream_error": bool(result.get("upstream_error")),
                     "peers_tried": peers_tried,
+                    "peers_unreachable": peers_unreachable,
                 }
 
         return {
@@ -624,6 +639,7 @@ class HostMonitorManager:
             "peer_name": None,
             "peer_http_status": None,
             "peers_tried": peers_tried,
+            "peers_unreachable": peers_unreachable,
         }
 
     # ── Orchestration & state machine ───────────────────────────────────
@@ -774,9 +790,25 @@ class HostMonitorManager:
                     )
                     return self._cache.get(host.host_id)
 
-            peer_info: dict[str, Any] = {"checked": False, "reachable": None, "peers_tried": []}
+            peer_info: dict[str, Any] = {"checked": False, "reachable": None, "peers_tried": [], "peers_unreachable": []}
             if not result.ok and not result.agent_error and not is_lan:
                 peer_info = await self._verify_via_peers(host, all_hosts)
+
+                # If domestic WAN canary passed but every overseas peer probe itself failed with a
+                # transport error and no other public host is reachable in this sweep, this is almost
+                # certainly a local international-egress outage rather than every VPS dying at once.
+                if (
+                    not peer_info.get("checked")
+                    and peer_info.get("peers_unreachable")
+                    and not (public_ok_hint and public_ok_hint.get("ok"))
+                ):
+                    logger.warning(
+                        "All overseas peer probes unreachable (%s) and no public host reachable; "
+                        "suppressing failure transition for %s",
+                        ",".join(peer_info["peers_unreachable"]),
+                        host.host_id,
+                    )
+                    return self._cache.get(host.host_id)
 
                 # Stronger confirmation window for 'blocked' (3+ minutes total; extended further on flapping or multi-WAN jitter)
                 if peer_info.get("reachable") is True and prev_state != "blocked":
@@ -1139,11 +1171,13 @@ class HostMonitorManager:
         config = notify_settings(session)
         if not all(config.get(key) for key in NOTIFY_KEYS):
             return
+        time_tag = f" [{_format_local_hhmm(now)}]"
+        tagged_content = f"{content}{time_tag}" if time_tag.strip() not in content else content
         payload = {
             "event_type": event_type,
             "event_key": alert_key,
             "title": _truncate_chars(title, 40),
-            "content": _truncate_utf8(content, 512),
+            "content": _truncate_utf8(tagged_content, 512),
             "level": level,
             "recipients": [config["NOTIFYHUB_RECIPIENT"]],
             "message_type": "text",
