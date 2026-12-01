@@ -36,7 +36,10 @@ logger = logging.getLogger(__name__)
 
 MAX_NOTIFY_ATTEMPTS = 5
 STARTUP_GRACE_SECONDS = 30.0
-BLOCKED_CONFIRMATION_SWEEPS = 3
+WAN_CONFIRMATION_SWEEPS = 3
+UPSTREAM_ERROR_CODES = {502, 503, 504}
+WAN_GROUP_PREFIX = "wan-"
+WAN_ALERT_PREFIX = "fleetge:wan-status:"
 WAN_CANARY_TARGETS: tuple[tuple[str, int], ...] = (
     ("223.5.5.5", 443),
     ("119.29.29.29", 443),
@@ -246,6 +249,27 @@ class DirectProbeResult:
     error: str = ""
 
 
+@dataclass(frozen=True)
+class PendingWanFailure:
+    endpoint: str
+    state: str
+    sweeps: int
+    since: datetime
+
+
+@dataclass
+class ConfirmedPathFailure:
+    host: HostConfig
+    pending: PendingWanFailure
+    previous_state: str
+    result: DirectProbeResult
+    attempts_failed: int
+    peer_info: dict[str, Any]
+    now: datetime
+    is_flapping: bool
+    multi_wan_degraded: bool
+
+
 class HostMonitorManager:
     """Background liveness monitor with tiered debounce, hysteresis, flapping guard, WAN canary, peer verification, and Notify Hub outbox."""
 
@@ -257,7 +281,7 @@ class HostMonitorManager:
         self._cache: dict[str, HostMonitorSummary] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._flap_history: dict[str, list[datetime]] = {}
-        self._pending_blocked: dict[str, tuple[str, int, datetime]] = {}
+        self._pending_wan_failures: dict[str, PendingWanFailure] = {}
         # Legacy test-override knobs (when retry_delay_seconds is set explicitly, it overrides all tiered delays)
         self.retry_count: int = 2
         self.retry_delay_seconds: float | None = None
@@ -322,7 +346,7 @@ class HostMonitorManager:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
-        self._pending_blocked.clear()
+        self._pending_wan_failures.clear()
         logger.info("HostMonitorManager stopped")
 
     async def _probe_loop(self) -> None:
@@ -515,7 +539,7 @@ class HostMonitorManager:
             latency_ms = int((time.monotonic() - started) * 1000)
             return DirectProbeResult(
                 ok=False,
-                agent_error=code in {401, 403, 404, 502, 503, 504},
+                agent_error=code in {401, 403, 404} or code in UPSTREAM_ERROR_CODES,
                 http_status=code,
                 failed_stage="http",
                 tcp_ok=True,
@@ -600,7 +624,7 @@ class HostMonitorManager:
 
         peers_tried: list[str] = []
         peers_unreachable: list[str] = []
-        any_answered = False
+        peers_failed: list[str] = []
         for peer in candidates[:2]:
             peers_tried.append(peer.host_id)
             try:
@@ -621,7 +645,6 @@ class HostMonitorManager:
                 peers_unreachable.append(peer.host_id)
                 continue
 
-            any_answered = True
             if result.get("reachable") is True:
                 return {
                     "checked": True,
@@ -633,15 +656,18 @@ class HostMonitorManager:
                     "peers_tried": peers_tried,
                     "peers_unreachable": peers_unreachable,
                 }
+            if result.get("reachable") is False:
+                peers_failed.append(peer.host_id)
 
         return {
-            "checked": any_answered,
-            "reachable": False if any_answered else None,
-            "peer_host_id": peers_tried[-1] if any_answered and peers_tried else None,
+            "checked": bool(peers_failed),
+            "reachable": False if peers_failed else None,
+            "peer_host_id": peers_failed[-1] if peers_failed else None,
             "peer_name": None,
             "peer_http_status": None,
             "peers_tried": peers_tried,
             "peers_unreachable": peers_unreachable,
+            "peers_failed": peers_failed,
         }
 
     # ── Orchestration & state machine ───────────────────────────────────
@@ -655,20 +681,22 @@ class HostMonitorManager:
         for stale in list(self._cache):
             if stale not in enabled_ids:
                 self._cache.pop(stale, None)
-                self._pending_blocked.pop(stale, None)
+                self._pending_wan_failures.pop(stale, None)
 
         public_ok_event = {"ok": False}
         sweep_context: dict[str, set[str]] = {"wan_ok": set(), "wan_failed": set()}
+        confirmed_paths: list[ConfirmedPathFailure] = []
 
         async def run_one(host: HostConfig) -> None:
             if not host.agent_url:
-                self._pending_blocked.pop(host.host_id, None)
+                self._pending_wan_failures.pop(host.host_id, None)
                 return
             summary = await self.probe_host(
                 host.host_id,
                 all_hosts=hosts,
                 public_ok_hint=public_ok_event,
                 sweep_context=sweep_context,
+                confirmed_paths=confirmed_paths,
             )
             if (
                 summary
@@ -680,6 +708,7 @@ class HostMonitorManager:
 
         # Run all hosts concurrently so one host's long WAN debounce does not starve others
         await asyncio.gather(*(run_one(h) for h in hosts), return_exceptions=True)
+        self._record_confirmed_paths(confirmed_paths)
 
     async def probe_host(
         self,
@@ -688,6 +717,7 @@ class HostMonitorManager:
         all_hosts: list[HostConfig] | None = None,
         public_ok_hint: dict[str, bool] | None = None,
         sweep_context: dict[str, set[str]] | None = None,
+        confirmed_paths: list[ConfirmedPathFailure] | None = None,
         skip_retry_delay: bool = False,
     ) -> HostMonitorSummary | None:
         lock = self._host_locks.setdefault(host_id, asyncio.Lock())
@@ -701,12 +731,12 @@ class HostMonitorManager:
                 existing_row = session.get(HostMonitorState, host_id)
                 prev_state = existing_row.state if existing_row is not None else "unknown"
             if host is None or not host.agent_url:
-                self._pending_blocked.pop(host_id, None)
+                self._pending_wan_failures.pop(host_id, None)
                 return None
 
             is_lan = _is_lan_host(host.agent_url)
             suspected_since = utc_now()
-            pending = self._pending_blocked.pop(host_id, None)
+            pending = self._pending_wan_failures.pop(host_id, None)
             result = await self._probe_direct_once(host)
             attempts_failed = 0 if result.ok else 1
 
@@ -821,39 +851,111 @@ class HostMonitorManager:
                     )
                     return self._cache.get(host.host_id)
 
-                # Count one qualifying result per sweep, regardless of the number of retries.
-                if peer_info.get("reachable") is True and prev_state != "blocked":
-                    count = 0
-                    if pending and pending[0] == host.agent_url:
-                        _, count, suspected_since = pending
-                    if not skip_retry_delay:
-                        count += 1
-                    if count < BLOCKED_CONFIRMATION_SWEEPS:
-                        if count:
-                            self._pending_blocked[host_id] = (host.agent_url, count, suspected_since)
-                        if host_id not in self._cache:
-                            self._cache[host_id] = self._row_to_summary(
-                                existing_row or HostMonitorState(host_id=host_id, state="unknown")
-                            )
-                        self._set_rechecking_cache(
-                            host_id,
-                            pending_failures=count,
-                            suspected_since=suspected_since,
-                            phase="blocked_confirm",
-                            failed_stage=result.failed_stage,
-                        )
-                        return self._cache[host_id]
-                    now = utc_now()
-
-            return self._apply_probe_outcome(
-                host,
-                result,
-                attempts_failed,
-                peer_info,
-                now,
-                is_flapping=is_flapping,
-                multi_wan_degraded=multi_wan_degraded,
+            now = utc_now()
+            failure_state = self._failure_state(result, peer_info)
+            needs_confirmation = failure_state == "blocked" or (
+                failure_state == "offline" and len(peer_info.get("peers_failed", [])) < 2
             )
+            if not result.ok and not is_lan and needs_confirmation and prev_state != failure_state:
+                # Short retries belong to one sweep. A differently classified result resets the count.
+                if pending is None or pending.endpoint != host.agent_url or pending.state != failure_state:
+                    pending = PendingWanFailure(host.agent_url, failure_state, 0, suspected_since)
+                if not skip_retry_delay:
+                    pending = PendingWanFailure(pending.endpoint, pending.state, pending.sweeps + 1, pending.since)
+                if pending.sweeps:
+                    self._pending_wan_failures[host_id] = pending
+                if host_id not in self._cache:
+                    self._cache[host_id] = self._row_to_summary(
+                        existing_row or HostMonitorState(host_id=host_id, state="unknown")
+                    )
+                self._set_rechecking_cache(
+                    host_id,
+                    pending_failures=pending.sweeps,
+                    suspected_since=pending.since,
+                    phase="blocked_confirm" if failure_state == "blocked" else "offline_confirm",
+                    failed_stage=result.failed_stage,
+                )
+                if skip_retry_delay or pending.sweeps < WAN_CONFIRMATION_SWEEPS:
+                    return self._cache[host_id]
+                if failure_state == "blocked" and confirmed_paths is not None:
+                    confirmed_paths.append(ConfirmedPathFailure(
+                        host, pending, prev_state, result, attempts_failed, peer_info, now,
+                        is_flapping, multi_wan_degraded,
+                    ))
+                    return self._cache[host_id]
+                suspected_since = pending.since
+
+            with Session(get_engine()) as session:
+                row = self._apply_probe_outcome(
+                    session, host, result, attempts_failed, peer_info, now,
+                    failure_state=failure_state, suspected_since=suspected_since,
+                    is_flapping=is_flapping, multi_wan_degraded=multi_wan_degraded,
+                )
+                session.commit()
+                summary = self._row_to_summary(row)
+            self._pending_wan_failures.pop(host_id, None)
+            self._cache[host_id] = summary
+            return summary
+
+    @staticmethod
+    def _failure_state(result: DirectProbeResult, peer_info: dict[str, Any]) -> str:
+        if result.agent_error or peer_info.get("peer_upstream_error"):
+            return "agent_error"
+        if peer_info.get("reachable") is True:
+            return "blocked"
+        return "offline"
+
+    def _record_confirmed_paths(self, paths: list[ConfirmedPathFailure]) -> None:
+        # A newer manual probe may have cleared the candidate while the sweep was finishing.
+        ready = [
+            path for path in paths
+            if self._pending_wan_failures.get(path.host.host_id) is path.pending
+        ]
+        if not ready:
+            return
+
+        locations = {
+            path.host.host_id: tuple(
+                (part or "").strip().casefold()
+                for part in (path.host.location_country, path.host.location_region, path.host.location_city)
+            )
+            for path in ready
+            if path.previous_state in {"unknown", "online"} and (path.host.location_city or "").strip()
+        }
+        grouped = locations.keys() if len(set(locations.values())) >= 2 else set()
+        now = utc_now()
+        group_id = f"{WAN_GROUP_PREFIX}{uuid.uuid4().hex}" if grouped else None
+
+        with Session(get_engine()) as session:
+            rows = [
+                self._apply_probe_outcome(
+                    session, path.host, path.result, path.attempts_failed, path.peer_info, path.now,
+                    failure_state="blocked",
+                    suspected_since=path.pending.since,
+                    group_incident_id=group_id if path.host.host_id in grouped else None,
+                    is_flapping=path.is_flapping,
+                    multi_wan_degraded=path.multi_wan_degraded,
+                )
+                for path in ready
+            ]
+            if group_id:
+                names = "、".join(sorted(
+                    path.host.display_name or path.host.host_id for path in ready if path.host.host_id in grouped
+                ))
+                self._enqueue_alert_in_session(
+                    session,
+                    host=None,
+                    event_type=ALERT_EVENT_TYPE,
+                    alert_key=f"{WAN_ALERT_PREFIX}{group_id}:alert",
+                    title="【Fleetge】控制端跨境线路疑似异常",
+                    content=f"国内连续三轮直连失败，海外复核入口仍可达。受影响主机：{names}。",
+                    level="warning",
+                    now=now,
+                )
+            session.commit()
+            for row in rows:
+                self._cache[row.host_id] = self._row_to_summary(row)
+                self._pending_wan_failures.pop(row.host_id, None)
 
     def _build_failure_reason(
         self,
@@ -865,22 +967,26 @@ class HostMonitorManager:
         is_flapping: bool = False,
     ) -> str:
         if new_state == "agent_error":
+            if peer_info.get("peer_upstream_error"):
+                peer_label = peer_info.get("peer_name") or "海外节点"
+                code = peer_info.get("peer_http_status")
+                return f"国内直连失败，{peer_label} 复核时入口返回 HTTP {code}，请检查反代和上游服务。"
             code = result.http_status
-            if code in {502, 503, 504}:
-                return f"主机公网反代返回 HTTP {code}，宿主机在线但 Agent 服务不可用，请检查 Agent 容器状态。"
+            if code in UPSTREAM_ERROR_CODES:
+                return f"Agent 入口返回 HTTP {code}，请检查反代和 Agent 容器。"
             return f"Agent 返回 HTTP {code}，宿主机在线但令牌或秘密路径配置异常，请检查配置。"
 
         if new_state == "blocked":
             peer_label = peer_info.get("peer_name") or peer_info.get("peer_host_id") or "海外节点"
             if result.tcp_ok and result.failed_stage == "tls":
                 if result.tls_error_kind == "reset":
-                    stage_desc = "国内直连 TLS 连接被重置（TCP 假通）"
+                    stage_desc = "国内直连 TLS 连接被重置"
                 elif result.tls_error_kind == "timeout":
-                    stage_desc = "国内直连 TLS 握手超时（TCP 假通）"
+                    stage_desc = "国内直连 TLS 握手超时"
                 else:
-                    stage_desc = "国内直连 TLS 超时/重置（TCP 假通）"
+                    stage_desc = "国内直连 TLS 超时或重置"
             elif result.tcp_ok and result.failed_stage == "http":
-                stage_desc = "国内直连 HTTP 超时/重置（TCP 假通）"
+                stage_desc = "国内直连 HTTP 超时或重置"
             elif result.failed_stage == "dns":
                 stage_desc = "国内 DNS 解析异常"
             else:
@@ -891,15 +997,16 @@ class HostMonitorManager:
             elif result.icmp_reachable is False:
                 icmp_note = "，ICMP 不可达"
             flap_note = "（近期线路频繁波动）" if is_flapping else ""
-            return f"{stage_desc}{icmp_note}，海外节点 {peer_label} 复核正常{flap_note}。请检查线路或端口策略。"
+            return f"{stage_desc}{icmp_note}，海外节点 {peer_label} 复核时入口可达{flap_note}。请检查控制端线路。"
 
         # offline
         if is_lan:
             return f"局域网直连探活连续失败（{result.failed_stage or 'network'}），疑似关机、死机或内网断连。"
-        if peer_info.get("checked"):
-            peers = "、".join(peer_info.get("peers_tried") or [])
-            return f"国内直连与海外节点（{peers}）均不可达，疑似死机、关机或机房故障，请登录服务商面板排查。"
-        return "国内直连不可达（暂无可用海外节点复核），疑似死机、关机或网络中断，请及时排查。"
+        failed_peers = peer_info.get("peers_failed", [])
+        if failed_peers:
+            peers = "、".join(failed_peers)
+            return f"国内直连与海外节点（{peers}）均无法访问主机入口。请检查服务商面板及入口配置。"
+        return "国内连续三轮无法访问主机入口，海外复核暂不可用。请检查线路及主机入口。"
 
     def _cancel_pending_incident_alerts_in_session(
         self,
@@ -907,6 +1014,7 @@ class HostMonitorManager:
         *,
         host_id: str,
         incident_id: str | None,
+        cancel_unattempted: bool = False,
     ) -> tuple[int, bool]:
         """Cancel unsent pending failure alerts for a recovered incident.
 
@@ -929,226 +1037,257 @@ class HostMonitorManager:
         for item in matched:
             if item.status == "sent":
                 had_sent = True
-            elif item.status == "pending" and item.attempts > 0:
+            elif item.status == "pending" and (item.attempts > 0 or cancel_unattempted):
                 item.status = "cancelled"
                 item.last_error = "Cancelled: host recovered before alert delivery."
                 session.add(item)
                 cancelled += 1
         return cancelled, had_sent
 
+    def _recover_wan_group_in_session(self, session: Session, group_id: str, now: datetime) -> None:
+        if session.exec(
+            select(HostMonitorState.host_id).where(HostMonitorState.active_incident_id == group_id).limit(1)
+        ).first() is not None:
+            return
+        alert = session.exec(
+            select(HostStatusAlertOutbox).where(HostStatusAlertOutbox.alert_key == f"{WAN_ALERT_PREFIX}{group_id}:alert")
+        ).first()
+        if alert is None:
+            return
+        if alert.status == "pending":
+            alert.status = "cancelled"
+            alert.last_error = "Cancelled: affected hosts recovered before alert delivery."
+            session.add(alert)
+        elif alert.status == "sent":
+            self._enqueue_alert_in_session(
+                session,
+                host=None,
+                event_type=RECOVERED_EVENT_TYPE,
+                alert_key=f"{WAN_ALERT_PREFIX}{group_id}:recovered",
+                title="【Fleetge】控制端跨境线路恢复",
+                content="本次受影响的主机均已恢复直连。",
+                level="info",
+                now=now,
+            )
+
     def _apply_probe_outcome(
         self,
+        session: Session,
         host: HostConfig,
         result: DirectProbeResult,
         attempts_failed: int,
         peer_info: dict[str, Any],
         now: datetime,
         *,
+        failure_state: str,
+        suspected_since: datetime,
+        group_incident_id: str | None = None,
         is_flapping: bool = False,
         multi_wan_degraded: bool = False,
-    ) -> HostMonitorSummary:
+    ) -> HostMonitorState:
         is_lan = _is_lan_host(host.agent_url)
         display_name = host.display_name or host.host_id
 
-        with Session(get_engine()) as session:
-            row = session.get(HostMonitorState, host.host_id)
-            if row is None:
-                row = HostMonitorState(host_id=host.host_id, state="unknown")
+        row = session.get(HostMonitorState, host.host_id)
+        if row is None:
+            row = HostMonitorState(host_id=host.host_id, state="unknown")
 
-            prev_state = row.state
-            prev_boot_id = row.boot_id
-            prev_state_since = as_utc(row.state_since) if row.state_since else None
-            prev_incident_id = row.active_incident_id
+        prev_state = row.state
+        prev_boot_id = row.boot_id
+        prev_state_since = as_utc(row.state_since) if row.state_since else None
+        prev_incident_id = row.active_incident_id
+        was_grouped = bool(prev_incident_id and prev_incident_id.startswith(WAN_GROUP_PREFIX))
 
-            row.last_checked_at = now
-            row.latency_ms = result.latency_ms
+        row.last_checked_at = now
+        row.latency_ms = result.latency_ms
 
-            if result.ok:
-                row.last_ok_at = now
-                row.consecutive_failures = 0
-                if result.uptime_seconds is not None:
-                    row.uptime_seconds = result.uptime_seconds
+        if result.ok:
+            row.last_ok_at = now
+            row.consecutive_failures = 0
+            if result.uptime_seconds is not None:
+                row.uptime_seconds = result.uptime_seconds
 
-                boot_changed = bool(prev_boot_id and result.boot_id and result.boot_id != prev_boot_id)
-                if result.boot_id:
-                    row.boot_id = result.boot_id
+            boot_changed = bool(prev_boot_id and result.boot_id and result.boot_id != prev_boot_id)
+            if result.boot_id:
+                row.boot_id = result.boot_id
 
-                reboot_type: str | None = None
-                if boot_changed:
-                    row.last_reboot_at = now
-                    if result.last_boot_shutdown_clean is True:
-                        reboot_type = "clean"
-                    elif result.last_boot_shutdown_clean is False:
-                        reboot_type = "unclean"
-                    else:
-                        reboot_type = "unknown"
-                    row.last_reboot_type = reboot_type
-
-                diagnostics = {
-                    "ok": True,
-                    "http_status": result.http_status,
-                    "latency_ms": result.latency_ms,
-                    "boot_changed": boot_changed,
-                    "reboot_type": reboot_type,
-                }
-                row.diagnostics_json = json.dumps(diagnostics, ensure_ascii=False)
-                row.last_reason = ""
-                row.state = "online"
-
-                if prev_state == "unknown":
-                    row.state_since = now
-                    row.active_incident_id = None
-                elif prev_state in {"offline", "blocked", "agent_error"}:
-                    duration_text = _format_duration((now - prev_state_since).total_seconds() if prev_state_since else None)
-                    incident_id = prev_incident_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-                    row.state_since = now
-                    row.active_incident_id = None
-                    self._record_flap_recovery(host.host_id, now)
-
-                    cancelled_count, had_sent_alert = self._cancel_pending_incident_alerts_in_session(
-                        session,
-                        host_id=host.host_id,
-                        incident_id=prev_incident_id,
-                    )
-
-                    if boot_changed and reboot_type == "unclean":
-                        self._enqueue_alert_in_session(
-                            session,
-                            host=host,
-                            event_type=ALERT_EVENT_TYPE,
-                            alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered-unclean",
-                            title=f"【Fleetge】异常重启恢复｜{display_name}",
-                            content=f"主机已上线（离线持续 {duration_text}），但上次为非正常关机，请检查系统日志与容器状态。",
-                            level="warning",
-                            now=now,
-                        )
-                    elif cancelled_count > 0 and not had_sent_alert:
-                        logger.info(
-                            "Cancelled %d unsent alert(s) for %s incident %s; suppressing redundant recovery alert",
-                            cancelled_count,
-                            host.host_id,
-                            incident_id,
-                        )
-                    elif boot_changed and reboot_type == "clean":
-                        self._enqueue_alert_in_session(
-                            session,
-                            host=host,
-                            event_type=RECOVERED_EVENT_TYPE,
-                            alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered",
-                            title=f"【Fleetge】恢复在线｜{display_name}",
-                            content=f"主机已恢复在线（离线持续 {duration_text}，检测到正常关机/重启后上线）。",
-                            level="info",
-                            now=now,
-                        )
-                    else:
-                        self._enqueue_alert_in_session(
-                            session,
-                            host=host,
-                            event_type=RECOVERED_EVENT_TYPE,
-                            alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered",
-                            title=f"【Fleetge】恢复在线｜{display_name}",
-                            content=f"直连探活已恢复正常（本次异常持续 {duration_text}，主机未重启）。",
-                            level="info",
-                            now=now,
-                        )
-                elif prev_state == "online" and boot_changed:
-                    uptime_text = _format_duration(result.uptime_seconds)
-                    boot_key = (result.boot_id or uuid.uuid4().hex)[:12]
-                    if reboot_type == "unclean":
-                        self._enqueue_alert_in_session(
-                            session,
-                            host=host,
-                            event_type=ALERT_EVENT_TYPE,
-                            alert_key=f"fleetge:host-status:{host.host_id}:reboot:{boot_key}",
-                            title=f"【Fleetge】异常重启｜{display_name}",
-                            content=f"检测到主机在未优雅关闭的情况下重启并上线（当前已运行 {uptime_text}），请排查 OOM、内核日志与容器状态。",
-                            level="warning",
-                            now=now,
-                        )
-                    elif reboot_type == "clean" and host_monitor_notify_clean_reboot(session=session):
-                        self._enqueue_alert_in_session(
-                            session,
-                            host=host,
-                            event_type=RECOVERED_EVENT_TYPE,
-                            alert_key=f"fleetge:host-status:{host.host_id}:reboot:{boot_key}",
-                            title=f"【Fleetge】正常重启｜{display_name}",
-                            content=f"检测到主机已完成正常重启并重新上线，当前已运行 {uptime_text}。",
-                            level="info",
-                            now=now,
-                        )
-            else:
-                if result.agent_error:
-                    new_state = "agent_error"
-                elif not is_lan and peer_info.get("reachable") is True:
-                    new_state = "blocked"
+            reboot_type: str | None = None
+            if boot_changed:
+                row.last_reboot_at = now
+                if result.last_boot_shutdown_clean is True:
+                    reboot_type = "clean"
+                elif result.last_boot_shutdown_clean is False:
+                    reboot_type = "unclean"
                 else:
-                    new_state = "offline"
+                    reboot_type = "unknown"
+                row.last_reboot_type = reboot_type
 
-                reason = self._build_failure_reason(
-                    new_state,
-                    result,
-                    peer_info,
-                    is_lan=is_lan,
-                    is_flapping=is_flapping,
+            diagnostics = {
+                "ok": True,
+                "http_status": result.http_status,
+                "latency_ms": result.latency_ms,
+                "boot_changed": boot_changed,
+                "reboot_type": reboot_type,
+            }
+            row.diagnostics_json = json.dumps(diagnostics, ensure_ascii=False)
+            row.last_reason = ""
+            row.state = "online"
+
+            if prev_state == "unknown":
+                row.state_since = now
+                row.active_incident_id = None
+            elif prev_state in {"offline", "blocked", "agent_error"}:
+                duration_text = _format_duration((now - prev_state_since).total_seconds() if prev_state_since else None)
+                incident_id = prev_incident_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+                row.state_since = now
+                row.active_incident_id = None
+                self._record_flap_recovery(host.host_id, now)
+
+                cancelled_count, had_sent_alert = self._cancel_pending_incident_alerts_in_session(
+                    session,
+                    host_id=host.host_id,
+                    incident_id=prev_incident_id,
+                    cancel_unattempted=was_grouped,
                 )
-                diagnostics = {
-                    "ok": False,
-                    "failed_stage": result.failed_stage,
-                    "tls_error_kind": result.tls_error_kind,
-                    "tcp_ok": result.tcp_ok,
-                    "http_status": result.http_status,
-                    "icmp_reachable": result.icmp_reachable,
-                    "icmp_received": result.icmp_received,
-                    "icmp_sent": result.icmp_sent,
-                    "error": result.error,
-                    "peer_checked": peer_info.get("checked"),
-                    "peer_reachable": peer_info.get("reachable"),
-                    "peer_host_id": peer_info.get("peer_host_id"),
-                    "peer_http_status": peer_info.get("peer_http_status"),
-                    "peers_tried": peer_info.get("peers_tried", []),
-                    "flapping": is_flapping,
-                    "multi_wan_degraded": multi_wan_degraded,
-                }
-                row.consecutive_failures += max(1, attempts_failed)
-                row.last_reason = reason
-                row.diagnostics_json = json.dumps(diagnostics, ensure_ascii=False)
 
-                state_changed = prev_state != new_state
-                if state_changed:
-                    if prev_state in {"unknown", "online"} or not prev_incident_id:
-                        row.state_since = now
-                        row.active_incident_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-                    row.state = new_state
-
-                    title_map = {
-                        "blocked": f"【Fleetge】疑似被墙｜{display_name}",
-                        "offline": f"【Fleetge】主机失联｜{display_name}",
-                        "agent_error": f"【Fleetge】Agent异常｜{display_name}",
-                    }
+                if boot_changed and reboot_type == "unclean":
                     self._enqueue_alert_in_session(
                         session,
                         host=host,
                         event_type=ALERT_EVENT_TYPE,
-                        alert_key=f"fleetge:host-status:{host.host_id}:inc-{row.active_incident_id}:{new_state}",
-                        title=title_map[new_state],
+                        alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered-unclean",
+                        title=f"【Fleetge】异常重启恢复｜{display_name}",
+                        content=f"主机已上线（离线持续 {duration_text}），但上次为非正常关机，请检查系统日志与容器状态。",
+                        level="warning",
+                        now=now,
+                    )
+                elif not had_sent_alert and (cancelled_count > 0 or was_grouped):
+                    logger.info(
+                        "Suppressing individual recovery after cancelling %d unsent alerts for %s incident %s",
+                        cancelled_count,
+                        host.host_id,
+                        incident_id,
+                    )
+                elif boot_changed and reboot_type == "clean":
+                    self._enqueue_alert_in_session(
+                        session,
+                        host=host,
+                        event_type=RECOVERED_EVENT_TYPE,
+                        alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered",
+                        title=f"【Fleetge】恢复在线｜{display_name}",
+                        content=f"主机已恢复在线（离线持续 {duration_text}，检测到正常关机/重启后上线）。",
+                        level="info",
+                        now=now,
+                    )
+                else:
+                    title = "国内直连恢复" if prev_state == "blocked" else "恢复在线"
+                    self._enqueue_alert_in_session(
+                        session,
+                        host=host,
+                        event_type=RECOVERED_EVENT_TYPE,
+                        alert_key=f"fleetge:host-status:{host.host_id}:inc-{incident_id}:recovered",
+                        title=f"【Fleetge】{title}｜{display_name}",
+                        content=f"直连探活已恢复正常（本次异常持续 {duration_text}，主机未重启）。",
+                        level="info",
+                        now=now,
+                    )
+            elif prev_state == "online" and boot_changed:
+                uptime_text = _format_duration(result.uptime_seconds)
+                boot_key = (result.boot_id or uuid.uuid4().hex)[:12]
+                if reboot_type == "unclean":
+                    self._enqueue_alert_in_session(
+                        session,
+                        host=host,
+                        event_type=ALERT_EVENT_TYPE,
+                        alert_key=f"fleetge:host-status:{host.host_id}:reboot:{boot_key}",
+                        title=f"【Fleetge】异常重启｜{display_name}",
+                        content=f"检测到主机在未优雅关闭的情况下重启并上线（当前已运行 {uptime_text}），请排查 OOM、内核日志与容器状态。",
+                        level="warning",
+                        now=now,
+                    )
+                elif reboot_type == "clean" and host_monitor_notify_clean_reboot(session=session):
+                    self._enqueue_alert_in_session(
+                        session,
+                        host=host,
+                        event_type=RECOVERED_EVENT_TYPE,
+                        alert_key=f"fleetge:host-status:{host.host_id}:reboot:{boot_key}",
+                        title=f"【Fleetge】正常重启｜{display_name}",
+                        content=f"检测到主机已完成正常重启并重新上线，当前已运行 {uptime_text}。",
+                        level="info",
+                        now=now,
+                    )
+        else:
+            reason = self._build_failure_reason(
+                failure_state,
+                result,
+                peer_info,
+                is_lan=is_lan,
+                is_flapping=is_flapping,
+            )
+            diagnostics = {
+                "ok": False,
+                "failed_stage": result.failed_stage,
+                "tls_error_kind": result.tls_error_kind,
+                "tcp_ok": result.tcp_ok,
+                "http_status": result.http_status,
+                "icmp_reachable": result.icmp_reachable,
+                "icmp_received": result.icmp_received,
+                "icmp_sent": result.icmp_sent,
+                "error": result.error,
+                "peer_checked": peer_info.get("checked"),
+                "peer_reachable": peer_info.get("reachable"),
+                "peer_host_id": peer_info.get("peer_host_id"),
+                "peer_http_status": peer_info.get("peer_http_status"),
+                "peer_upstream_error": bool(peer_info.get("peer_upstream_error")),
+                "peers_tried": peer_info.get("peers_tried", []),
+                "peers_failed": peer_info.get("peers_failed", []),
+                "flapping": is_flapping,
+                "multi_wan_degraded": multi_wan_degraded,
+            }
+            row.consecutive_failures += max(1, attempts_failed)
+            row.last_reason = reason
+            row.diagnostics_json = json.dumps(diagnostics, ensure_ascii=False)
+
+            state_changed = prev_state != failure_state
+            if state_changed:
+                if prev_state in {"unknown", "online"} or not prev_incident_id:
+                    row.state_since = suspected_since
+                    row.active_incident_id = group_incident_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+                row.state = failure_state
+
+                if not group_incident_id:
+                    if failure_state == "blocked":
+                        title = "国内直连持续异常"
+                    elif failure_state == "agent_error":
+                        upstream = result.http_status in UPSTREAM_ERROR_CODES or peer_info.get("peer_upstream_error")
+                        title = "反代上游异常" if upstream else "Agent异常"
+                    elif is_lan:
+                        title = "主机失联"
+                    else:
+                        title = "多地无法访问主机入口" if len(peer_info.get("peers_failed", [])) >= 2 else "主机入口持续不可达"
+                    self._enqueue_alert_in_session(
+                        session,
+                        host=host,
+                        event_type=ALERT_EVENT_TYPE,
+                        alert_key=f"fleetge:host-status:{host.host_id}:inc-{row.active_incident_id}:{failure_state}",
+                        title=f"【Fleetge】{title}｜{display_name}",
                         content=reason,
                         level="warning",
                         now=now,
                     )
 
-            row.updated_at = now
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            summary = self._row_to_summary(row)
-            self._cache[host.host_id] = summary
-            return summary
+        row.updated_at = now
+        session.add(row)
+        if result.ok and was_grouped and prev_incident_id:
+            session.flush()
+            self._recover_wan_group_in_session(session, prev_incident_id, now)
+        return row
 
     def _enqueue_alert_in_session(
         self,
         session: Session,
         *,
-        host: HostConfig,
+        host: HostConfig | None,
         event_type: str,
         alert_key: str,
         title: str,
@@ -1176,12 +1315,12 @@ class HostMonitorManager:
             "level": level,
             "recipients": [config["NOTIFYHUB_RECIPIENT"]],
             "message_type": "text",
-            "_host_icon": host.logo,
+            "_host_icon": host.logo if host else None,
         }
         session.add(
             HostStatusAlertOutbox(
                 alert_key=alert_key,
-                host_id=host.host_id,
+                host_id=host.host_id if host else "",
                 event_type=event_type,
                 status="pending",
                 notify_url=config["NOTIFYHUB_URL"],
@@ -1271,15 +1410,25 @@ class HostMonitorManager:
     def _finish_delivery(self, alert_id: int, status: str, error: str, *, sent: bool = False) -> None:
         with Session(get_engine()) as session:
             alert = session.get(HostStatusAlertOutbox, alert_id)
-            if alert is None or alert.status != "pending":
+            if alert is None:
+                return
+            wan_warning = alert.alert_key.startswith(WAN_ALERT_PREFIX) and alert.event_type == ALERT_EVENT_TYPE
+            # Notify Hub may accept an in-flight warning after the last affected host recovers.
+            accepted_after_recovery = sent and wan_warning and alert.status == "cancelled"
+            if alert.status != "pending" and not accepted_after_recovery:
                 return
             alert.status = status
             alert.last_error = error
             if status not in {"cancelled", "expired"}:
                 alert.attempts += 1
-            if sent:
-                alert.sent_at = utc_now()
             session.add(alert)
+            if sent:
+                now = utc_now()
+                alert.sent_at = now
+                if wan_warning:
+                    group_id = alert.alert_key.removeprefix(WAN_ALERT_PREFIX).removesuffix(":alert")
+                    session.flush()
+                    self._recover_wan_group_in_session(session, group_id, now)
             session.commit()
 
 

@@ -26,7 +26,7 @@
     <!-- Top Header: Identity & Actionable Badges -->
     <header class="card-header">
       <div class="identity-left">
-        <!-- 双层呼吸脉冲指示灯：表达在线/降级/离线/疑似被墙/Agent异常 -->
+        <!-- 状态指示灯 -->
         <span class="status-pulse" :class="`is-${effectiveStatus}`" />
         <div class="title-group">
           <div class="name-row">
@@ -69,7 +69,7 @@
           :class="`is-${effectiveStatus}`"
           :title="host.monitor?.reason || host.error_message || ''"
         >
-          <span class="chip-text">{{ getStatusLabel(effectiveStatus) }}</span>
+          <span class="chip-text">{{ recheckLabel || getStatusLabel(effectiveStatus) }}</span>
         </span>
       </div>
     </header>
@@ -233,11 +233,21 @@ function getExpiryTier(days?: number): "safe" | "notice" | "warn" | "urgent" | "
   return "safe";
 }
 
+const recheckLabel = computed(() => {
+  const monitor = props.host.monitor;
+  if (monitor?.state !== "online" && monitor?.state !== "unknown") return "";
+  const phase = monitor.diagnostics?.recheck_phase;
+  if (phase === "blocked_confirm") return t("status.directRecheck");
+  if (phase === "offline_confirm") return t("status.reachabilityRecheck");
+  return "";
+});
+
 const effectiveStatus = computed(() => {
   const mState = props.host.monitor?.state;
   if (mState && (mState === "blocked" || mState === "offline" || mState === "agent_error")) {
     return mState;
   }
+  if (recheckLabel.value) return "degraded";
   return props.host.status;
 });
 

@@ -47,6 +47,7 @@ def _seed_hosts(eng):
             enabled=True,
             agent_url="https://agent.lightlayer.198909.xyz/sec",
             logo="lightlayer",
+            location_city="Los Angeles",
         ))
         session.add(HostConfig(
             host_id="oc-chicago",
@@ -54,6 +55,13 @@ def _seed_hosts(eng):
             enabled=True,
             agent_url="https://metrics.oc.198909.xyz/sec",
             logo="oracle",
+            location_city="Chicago",
+        ))
+        session.add(HostConfig(
+            host_id="zgo-la",
+            display_name="ZGO LA",
+            agent_url="https://zgo.example.test",
+            location_city="Los Angeles",
         ))
         session.commit()
 
@@ -129,7 +137,7 @@ class HostMonitorTests(unittest.TestCase):
 
                 s2 = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s2.state, "blocked")
-                self.assertIn("TCP 假通", s2.reason)
+                self.assertIn("TLS", s2.reason)
                 self.assertIn("ICMP 可达", s2.reason)
                 self.assertIn("OC Chicago", s2.reason)
 
@@ -138,7 +146,7 @@ class HostMonitorTests(unittest.TestCase):
             payload = json.loads(rows[0].payload)
             self.assertEqual(payload["event_type"], hm.ALERT_EVENT_TYPE)
             self.assertEqual(payload["level"], "warning")
-            self.assertIn("疑似被墙", payload["title"])
+            self.assertIn("国内直连持续异常", payload["title"])
             self.assertLessEqual(len(payload["title"]), 40)
             self.assertLessEqual(len(payload["content"].encode("utf-8")), 512)
 
@@ -161,7 +169,7 @@ class HostMonitorTests(unittest.TestCase):
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
 
-    def test_offline_when_both_direct_and_peer_fail_and_escalates_from_blocked(self):
+    def test_two_verified_peer_failures_escalate_from_blocked_in_one_sweep(self):
         async def exercise():
             # Start online
             with patch.object(
@@ -182,7 +190,7 @@ class HostMonitorTests(unittest.TestCase):
                     s_blocked = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s_blocked.state, "blocked")
 
-            # Then peer also fails -> escalates to offline
+            # Both overseas nodes execute the check and report that the target is unreachable.
             with (
                 patch.object(self.manager, "_probe_direct_once", AsyncMock(return_value=fail_res)),
                 patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
@@ -190,11 +198,12 @@ class HostMonitorTests(unittest.TestCase):
             ):
                 s_off = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s_off.state, "offline")
+                self.assertEqual(s_off.diagnostics["peers_failed"], ["oc-chicago", "zgo-la"])
 
             rows = self._outbox_rows()
             self.assertEqual(len(rows), 2)
-            self.assertIn("疑似被墙", json.loads(rows[0].payload)["title"])
-            self.assertIn("主机失联", json.loads(rows[1].payload)["title"])
+            self.assertIn("国内直连持续异常", json.loads(rows[0].payload)["title"])
+            self.assertIn("多地无法访问主机入口", json.loads(rows[1].payload)["title"])
 
             # Recovers with NEW boot_id and clean=False -> single merged unclean-reboot recovery alert
             with patch.object(
@@ -268,7 +277,30 @@ class HostMonitorTests(unittest.TestCase):
 
             rows = self._outbox_rows()
             self.assertEqual(len(rows), 1)
-            self.assertIn("Agent异常", json.loads(rows[0].payload)["title"])
+            self.assertIn("反代上游异常", json.loads(rows[0].payload)["title"])
+
+        with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
+            asyncio.run(exercise())
+
+    def test_overseas_proxy_error_is_not_counted_as_path_only_failure(self):
+        async def exercise():
+            direct_failure = hm.DirectProbeResult(ok=False, failed_stage="tls", tcp_ok=True, tls_error_kind="reset")
+            with (
+                patch.object(self.manager, "_probe_direct_once", AsyncMock(return_value=direct_failure)),
+                patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
+                patch.object(self.manager, "_call_peer_probe", AsyncMock(return_value={
+                    "reachable": True, "http_status": 503, "upstream_error": True,
+                })),
+            ):
+                summary = await self.manager.probe_host("lightlayer-la")
+            self.assertEqual(summary.state, "agent_error")
+            self.assertTrue(summary.diagnostics["peer_upstream_error"])
+            rows = self._outbox_rows()
+            self.assertEqual(len(rows), 1)
+            payload = json.loads(rows[0].payload)
+            self.assertIn("反代上游异常", payload["title"])
+            self.assertIn("OC Chicago", payload["content"])
+            self.assertIn("HTTP 503", payload["content"])
 
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
@@ -539,6 +571,87 @@ class HostMonitorTests(unittest.TestCase):
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
 
+    def test_one_peer_failure_and_one_unavailable_peer_require_three_sweeps(self):
+        async def exercise():
+            fail = hm.DirectProbeResult(ok=False, failed_stage="tcp")
+
+            async def peer_probe(peer, **_):
+                if peer.host_id == "zgo-la":
+                    raise httpx.ConnectTimeout("peer unavailable")
+                return {"reachable": False, "failed_stage": "tcp"}
+
+            with (
+                patch.object(self.manager, "_probe_direct_once", AsyncMock(return_value=fail)),
+                patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
+                patch.object(self.manager, "_call_peer_probe", side_effect=peer_probe),
+            ):
+                for _ in range(2):
+                    summary = await self.manager.probe_host("lightlayer-la")
+                    self.assertEqual(summary.state, "unknown")
+                    self.assertEqual(self._outbox_rows(), [])
+                summary = await self.manager.probe_host("lightlayer-la")
+
+            self.assertEqual(summary.state, "offline")
+            self.assertEqual(summary.diagnostics["peers_failed"], ["oc-chicago"])
+            payload = json.loads(self._outbox_rows()[0].payload)
+            self.assertIn("主机入口持续不可达", payload["title"])
+            self.assertNotIn("zgo-la", payload["content"])
+
+        with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
+            asyncio.run(exercise())
+
+    def test_sweep_groups_confirmed_path_failures_and_sends_one_recovery(self):
+        async def exercise():
+            failed_hosts = set()
+            ok = hm.DirectProbeResult(ok=True, boot_id="boot-group")
+            fail = hm.DirectProbeResult(ok=False, failed_stage="tls", tls_error_kind="reset", tcp_ok=True)
+
+            async def direct(host):
+                return fail if host.host_id in failed_hosts else ok
+
+            async def peer_probe(peer, **_):
+                if peer.host_id in failed_hosts:
+                    raise httpx.ConnectTimeout("peer unavailable from controller")
+                return {"reachable": True, "http_status": 404}
+
+            with (
+                patch.object(self.manager, "_probe_direct_once", side_effect=direct),
+                patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
+                patch.object(self.manager, "_call_peer_probe", side_effect=peer_probe),
+            ):
+                await self.manager.probe_all_hosts()
+                failed_hosts.update(("lightlayer-la", "oc-chicago"))
+                for _ in range(2):
+                    await self.manager.probe_all_hosts()
+                    self.assertEqual(self._outbox_rows(), [])
+                await self.manager.probe_all_hosts()
+            rows = self._outbox_rows()
+            self.assertEqual(len(rows), 1)
+            payload = json.loads(rows[0].payload)
+            self.assertIn("控制端跨境线路疑似异常", payload["title"])
+            self.assertIn("Lightlayer LA", payload["content"])
+            self.assertIn("OC Chicago", payload["content"])
+            self.assertEqual(self.manager.get_summary("lightlayer-la").state, "blocked")
+            self.assertEqual(self.manager.get_summary("oc-chicago").state, "blocked")
+            self.manager._finish_delivery(rows[0].id, "sent", "", sent=True)
+
+            restarted = hm.HostMonitorManager()
+            restarted.retry_delay_seconds = 0
+            restarted.load_cache_from_db()
+            with patch.object(restarted, "_probe_direct_once", AsyncMock(return_value=ok)):
+                await restarted.probe_host("lightlayer-la")
+                self.assertEqual(len(self._outbox_rows()), 1)
+                await restarted.probe_host("oc-chicago")
+                await restarted.probe_host("oc-chicago")
+
+            rows = self._outbox_rows()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1].event_type, hm.RECOVERED_EVENT_TYPE)
+            self.assertIn("控制端跨境线路恢复", json.loads(rows[1].payload)["title"])
+
+        with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
+            asyncio.run(exercise())
+
     def test_international_egress_outage_suppresses_offline_when_all_peers_unreachable(self):
         async def exercise():
             with patch.object(
@@ -564,16 +677,45 @@ class HostMonitorTests(unittest.TestCase):
                 self.assertEqual(s_suppressed.state, "online")
                 self.assertEqual(self._outbox_rows(), [])
 
-                # If another public host IS reachable in the same sweep, do NOT suppress
+                # Other hosts are reachable, but missing peer evidence still calls for three sweeps.
+                for count in (1, 2):
+                    pending = await self.manager.probe_host("oc-chicago", public_ok_hint={"ok": True})
+                    self.assertEqual(pending.state, "online")
+                    self.assertEqual(pending.diagnostics["pending_failures"], count)
+                    self.assertEqual(pending.diagnostics["recheck_phase"], "offline_confirm")
+                    self.assertEqual(self._outbox_rows(), [])
                 s_offline = await self.manager.probe_host("oc-chicago", public_ok_hint={"ok": True})
                 self.assertEqual(s_offline.state, "offline")
                 rows = self._outbox_rows()
                 self.assertEqual(len(rows), 1)
                 payload = json.loads(rows[0].payload)
+                self.assertIn("海外复核暂不可用", payload["content"])
                 self.assertRegex(payload["content"], r"\[\d{2}:\d{2}\]$")
 
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
+
+    def test_group_warning_accepted_during_recovery_is_paired_once(self):
+        with Session(self.eng) as session:
+            alert = HostStatusAlertOutbox(
+                alert_key="fleetge:wan-status:wan-race:alert",
+                host_id="",
+                event_type=hm.ALERT_EVENT_TYPE,
+                status="cancelled",
+                expires_at=hm.utc_now() + timedelta(hours=24),
+            )
+            session.add(alert)
+            session.commit()
+            alert_id = alert.id
+
+        with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
+            self.manager._finish_delivery(alert_id, "sent", "", sent=True)
+            self.manager._finish_delivery(alert_id, "sent", "", sent=True)
+
+        rows = self._outbox_rows()
+        self.assertEqual([row.event_type for row in rows], [hm.ALERT_EVENT_TYPE, hm.RECOVERED_EVENT_TYPE])
+        self.assertEqual(rows[0].status, "sent")
+        self.assertEqual(rows[1].alert_key, "fleetge:wan-status:wan-race:recovered")
 
 
 if __name__ == "__main__":
