@@ -116,6 +116,17 @@ class HostMonitorTests(unittest.TestCase):
                     AsyncMock(return_value={"reachable": True, "http_status": 404, "upstream_error": False}),
                 ),
             ):
+                for count in (1, 2):
+                    pending = await self.manager.probe_host("lightlayer-la")
+                    self.assertEqual(pending.state, "online")
+                    self.assertEqual(pending.diagnostics["pending_failures"], count)
+                    self.assertEqual(self._outbox_rows(), [])
+
+                manual = await self.manager.probe_host("lightlayer-la", skip_retry_delay=True)
+                self.assertEqual(manual.state, "online")
+                self.assertEqual(manual.diagnostics["pending_failures"], 2)
+                self.assertEqual(self._outbox_rows(), [])
+
                 s2 = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s2.state, "blocked")
                 self.assertIn("TCP 假通", s2.reason)
@@ -167,7 +178,8 @@ class HostMonitorTests(unittest.TestCase):
                 patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
                 patch.object(self.manager, "_call_peer_probe", AsyncMock(return_value={"reachable": True, "http_status": 404})),
             ):
-                s_blocked = await self.manager.probe_host("lightlayer-la")
+                for _ in range(3):
+                    s_blocked = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s_blocked.state, "blocked")
 
             # Then peer also fails -> escalates to offline
@@ -367,7 +379,7 @@ class HostMonitorTests(unittest.TestCase):
         self.assertIsInstance(decoded["hosts"][0]["monitor"]["state_since"], str)
 
     def test_blocked_extra_confirm_suppresses_short_cross_border_jitter(self):
-        """WAN host fails 3 times (initial + 2 retries), peer succeeds, then 4th confirmation probe succeeds -> stays online with 0 alerts."""
+        """A TLS reset that clears before the third failed sweep sends neither alert."""
         async def exercise():
             with patch.object(
                 self.manager,
@@ -377,22 +389,24 @@ class HostMonitorTests(unittest.TestCase):
                 await self.manager.probe_host("lightlayer-la")
 
             fail_res = hm.DirectProbeResult(
-                ok=False, failed_stage="tls", tls_error_kind="timeout", tcp_ok=True, icmp_reachable=False, error="Timeout"
+                ok=False, failed_stage="tls", tls_error_kind="reset", tcp_ok=True, icmp_reachable=True
             )
             ok_res = hm.DirectProbeResult(ok=True, http_status=200, latency_ms=150, boot_id="boot-z")
-            calls = [fail_res, fail_res, fail_res, ok_res]
-
-            async def fake_direct(_host):
-                return calls.pop(0)
+            probe = AsyncMock(side_effect=[fail_res] * 6 + [ok_res] + [fail_res] * 3)
 
             with (
-                patch.object(self.manager, "_probe_direct_once", side_effect=fake_direct),
+                patch.object(self.manager, "_probe_direct_once", probe),
                 patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
                 patch.object(self.manager, "_call_peer_probe", AsyncMock(return_value={"reachable": True, "http_status": 404})),
             ):
-                s = await self.manager.probe_host("lightlayer-la")
-                self.assertEqual(s.state, "online")
-                self.assertEqual(calls, [])
+                for count in (1, 2):
+                    pending = await self.manager.probe_host("lightlayer-la")
+                    self.assertEqual(pending.diagnostics["pending_failures"], count)
+                recovered = await self.manager.probe_host("lightlayer-la")
+                self.assertEqual(recovered.state, "online")
+                self.assertFalse((recovered.diagnostics or {}).get("rechecking"))
+                pending = await self.manager.probe_host("lightlayer-la")
+                self.assertEqual(pending.diagnostics["pending_failures"], 1)
 
             self.assertEqual(self._outbox_rows(), [])
 
@@ -417,7 +431,8 @@ class HostMonitorTests(unittest.TestCase):
                 patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
                 patch.object(self.manager, "_call_peer_probe", AsyncMock(return_value={"reachable": True, "http_status": 404})),
             ):
-                s_blk = await self.manager.probe_host("lightlayer-la")
+                for _ in range(3):
+                    s_blk = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s_blk.state, "blocked")
                 self.assertIn("TLS 连接被重置", s_blk.reason)
 
@@ -446,7 +461,6 @@ class HostMonitorTests(unittest.TestCase):
         fresh = hm.HostMonitorManager()
         self.assertEqual(fresh._effective_retry_delays(is_lan=True, skip_retry_delay=False), [15.0, 30.0])
         self.assertEqual(fresh._effective_retry_delays(is_lan=False, skip_retry_delay=False), [30.0, 60.0])
-        self.assertEqual(fresh.wan_blocked_extra_delay, 90.0)
         self.assertEqual(fresh.wan_recovery_confirm_delay, 30.0)
 
         timeout_res = hm.DirectProbeResult(ok=False, failed_stage="tls", tls_error_kind="timeout", tcp_ok=True, icmp_reachable=False)
@@ -497,7 +511,7 @@ class HostMonitorTests(unittest.TestCase):
         with patch.object(hm, "engine", self.eng), patch.object(auto_update, "engine", self.eng):
             asyncio.run(exercise())
 
-    def test_flapping_or_multi_wan_extends_blocked_confirmation_rounds(self):
+    def test_blocked_status_reports_recent_flapping(self):
         async def exercise():
             with patch.object(
                 self.manager,
@@ -506,7 +520,6 @@ class HostMonitorTests(unittest.TestCase):
             ):
                 await self.manager.probe_host("lightlayer-la")
 
-            # Pre-seed 2 recent recoveries -> flapping=True, expects 1 initial + 2 retries + 2 extra blocked confirms = 5 calls
             now = hm.utc_now()
             self.manager._flap_history["lightlayer-la"] = [now - timedelta(minutes=10), now - timedelta(minutes=5)]
 
@@ -517,9 +530,9 @@ class HostMonitorTests(unittest.TestCase):
                 patch.object(self.manager, "_check_local_wan_egress", AsyncMock(return_value=True)),
                 patch.object(self.manager, "_call_peer_probe", AsyncMock(return_value={"reachable": True, "http_status": 404})),
             ):
-                s = await self.manager.probe_host("lightlayer-la")
+                for _ in range(3):
+                    s = await self.manager.probe_host("lightlayer-la")
                 self.assertEqual(s.state, "blocked")
-                self.assertEqual(probe_mock.await_count, 5)
                 self.assertTrue(s.diagnostics["flapping"])
                 self.assertIn("近期线路频繁波动", s.reason)
 

@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 MAX_NOTIFY_ATTEMPTS = 5
 STARTUP_GRACE_SECONDS = 30.0
+BLOCKED_CONFIRMATION_SWEEPS = 3
 WAN_CANARY_TARGETS: tuple[tuple[str, int], ...] = (
     ("223.5.5.5", 443),
     ("119.29.29.29", 443),
@@ -256,13 +257,13 @@ class HostMonitorManager:
         self._cache: dict[str, HostMonitorSummary] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._flap_history: dict[str, list[datetime]] = {}
+        self._pending_blocked: dict[str, tuple[str, int, datetime]] = {}
         # Legacy test-override knobs (when retry_delay_seconds is set explicitly, it overrides all tiered delays)
         self.retry_count: int = 2
         self.retry_delay_seconds: float | None = None
         # Tiered debounce & hysteresis defaults
         self.lan_retry_delays: tuple[float, ...] = (15.0, 30.0)
         self.wan_retry_delays: tuple[float, ...] = (30.0, 60.0)
-        self.wan_blocked_extra_delay: float = 90.0
         self.wan_recovery_confirm_delay: float = 30.0
         self.flapping_window_seconds: float = 1800.0
         self.flapping_threshold: int = 2
@@ -321,6 +322,7 @@ class HostMonitorManager:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
+        self._pending_blocked.clear()
         logger.info("HostMonitorManager stopped")
 
     async def _probe_loop(self) -> None:
@@ -653,12 +655,14 @@ class HostMonitorManager:
         for stale in list(self._cache):
             if stale not in enabled_ids:
                 self._cache.pop(stale, None)
+                self._pending_blocked.pop(stale, None)
 
         public_ok_event = {"ok": False}
         sweep_context: dict[str, set[str]] = {"wan_ok": set(), "wan_failed": set()}
 
         async def run_one(host: HostConfig) -> None:
             if not host.agent_url:
+                self._pending_blocked.pop(host.host_id, None)
                 return
             summary = await self.probe_host(
                 host.host_id,
@@ -666,7 +670,12 @@ class HostMonitorManager:
                 public_ok_hint=public_ok_event,
                 sweep_context=sweep_context,
             )
-            if summary and summary.state == "online" and not _is_lan_host(host.agent_url):
+            if (
+                summary
+                and summary.state == "online"
+                and not (summary.diagnostics or {}).get("rechecking")
+                and not _is_lan_host(host.agent_url)
+            ):
                 public_ok_event["ok"] = True
 
         # Run all hosts concurrently so one host's long WAN debounce does not starve others
@@ -692,10 +701,12 @@ class HostMonitorManager:
                 existing_row = session.get(HostMonitorState, host_id)
                 prev_state = existing_row.state if existing_row is not None else "unknown"
             if host is None or not host.agent_url:
+                self._pending_blocked.pop(host_id, None)
                 return None
 
             is_lan = _is_lan_host(host.agent_url)
             suspected_since = utc_now()
+            pending = self._pending_blocked.pop(host_id, None)
             result = await self._probe_direct_once(host)
             attempts_failed = 0 if result.ok else 1
 
@@ -810,44 +821,28 @@ class HostMonitorManager:
                     )
                     return self._cache.get(host.host_id)
 
-                # Stronger confirmation window for 'blocked' (3+ minutes total; extended further on flapping or multi-WAN jitter)
+                # Count one qualifying result per sweep, regardless of the number of retries.
                 if peer_info.get("reachable") is True and prev_state != "blocked":
-                    extra_rounds = 1
-                    if is_flapping or multi_wan_degraded:
-                        extra_rounds = 2
-                    extra_delay = self._effective_extra_delay(
-                        self.wan_blocked_extra_delay, skip_retry_delay=skip_retry_delay
-                    )
-                    for round_idx in range(extra_rounds):
+                    count = 0
+                    if pending and pending[0] == host.agent_url:
+                        _, count, suspected_since = pending
+                    if not skip_retry_delay:
+                        count += 1
+                    if count < BLOCKED_CONFIRMATION_SWEEPS:
+                        if count:
+                            self._pending_blocked[host_id] = (host.agent_url, count, suspected_since)
+                        if host_id not in self._cache:
+                            self._cache[host_id] = self._row_to_summary(
+                                existing_row or HostMonitorState(host_id=host_id, state="unknown")
+                            )
                         self._set_rechecking_cache(
-                            host.host_id,
-                            pending_failures=attempts_failed,
+                            host_id,
+                            pending_failures=count,
                             suspected_since=suspected_since,
-                            phase=f"blocked_confirm_{round_idx + 1}",
+                            phase="blocked_confirm",
                             failed_stage=result.failed_stage,
                         )
-                        if extra_delay > 0:
-                            await asyncio.sleep(extra_delay)
-                        confirm_direct = await self._probe_direct_once(host)
-                        result = confirm_direct
-                        if confirm_direct.ok:
-                            attempts_failed = 0
-                            peer_info = {"checked": False, "reachable": None, "peers_tried": []}
-                            break
-                        attempts_failed += 1
-                        if confirm_direct.agent_error:
-                            peer_info = {"checked": False, "reachable": None, "peers_tried": []}
-                            break
-                        wan_still_ok = bool(public_ok_hint and public_ok_hint.get("ok")) or await self._check_local_wan_egress()
-                        if not wan_still_ok:
-                            logger.warning(
-                                "Local WAN egress unavailable during blocked confirmation for %s; suppressing transition",
-                                host.host_id,
-                            )
-                            return self._cache.get(host.host_id)
-                        peer_info = await self._verify_via_peers(host, all_hosts)
-                        if peer_info.get("reachable") is not True:
-                            break
+                        return self._cache[host_id]
                     now = utc_now()
 
             return self._apply_probe_outcome(
