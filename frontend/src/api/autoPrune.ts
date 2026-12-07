@@ -18,13 +18,15 @@ export interface AutoPruneSettings {
 
 export type AutoPruneSettingsUpdate = Omit<AutoPruneSettings, "states">;
 
+const autoPrunePath = "/api/admin/auto-prune";
+
 export const autoPruneApi = {
   async getSettings(signal?: AbortSignal): Promise<AutoPruneSettings> {
-    const { data } = await apiClient.get<AutoPruneSettings>("/admin/auto-prune", { signal });
+    const { data } = await apiClient.get<AutoPruneSettings>(autoPrunePath, { signal });
     return data;
   },
   async saveSettings(payload: AutoPruneSettingsUpdate): Promise<AutoPruneSettings> {
-    const { data } = await apiClient.put<AutoPruneSettings>("/admin/auto-prune", payload);
+    const { data } = await apiClient.put<AutoPruneSettings>(autoPrunePath, payload);
     return data;
   },
 };
