@@ -196,13 +196,17 @@ class AutoUpdateManager:
             if not targets:
                 continue
             request_id = str(uuid.uuid4())
+            target_key = auto_update_policy.target_signature_from_snapshot(snap, stack.name)
             with Session(get_engine()) as session:
+                if not auto_update_policy.prepare_auto_enqueue(session, host_id, stack.name, target_key):
+                    continue
                 active_run = session.exec(select(AutoUpdateRun).where(
                     AutoUpdateRun.host_id == host_id,
                     AutoUpdateRun.stack_name == stack.name,
                     AutoUpdateRun.status.in_(["queued", "running"]),
                 )).first()
                 if active_run:
+                    session.commit()
                     continue
                 run = AutoUpdateRun(
                     host_id=host_id,
@@ -686,7 +690,11 @@ class AutoUpdateManager:
             return "uncertain", f"Agent job {job_id} did not reach a confirmed terminal state."
 
         if job.get("status") == "failed" or job.get("status") == "error":
-            return "failed", job.get("message") or f"Agent job {job_id} failed."
+            phase = job.get("phase") or ""
+            msg = job.get("message") or f"Agent job {job_id} failed."
+            if phase == "pull" and not msg.startswith("升级失败，阶段：pull"):
+                msg = f"升级失败，阶段：pull。{msg}"
+            return "failed", msg
         if job.get("status") in {"uncertain", "skipped"}:
             return job["status"], job.get("message") or f"Agent job {job_id} ended as {job['status']}."
         if job.get("status") != "success":
@@ -868,8 +876,15 @@ class AutoUpdateManager:
         return title
 
     @staticmethod
-    def _notification_content(run: AutoUpdateRun) -> str:
-        summary = "运行检查通过" if run.status == "success" else "自动更新已暂停，请在 Fleetge 查看记录并处理"
+    def _notification_content(run: AutoUpdateRun, policy: StackAutoUpdate | None = None) -> str:
+        if run.status == "success":
+            summary = "运行检查通过"
+        elif policy is not None and policy.skipped_target_key:
+            summary = "已跳过当前版本，将在新版本发布后恢复自动更新"
+        elif policy is not None and policy.consecutive_failures > 0:
+            summary = f"自动更新仍保持开启，将在冷却后自动重试（第 {policy.consecutive_failures}/{auto_update_policy.MAX_TRANSIENT_RETRIES} 次失败）"
+        else:
+            summary = "自动更新失败，请在 Fleetge 查看记录并处理"
         parts = [run.host_id, summary]
         targets = json.loads(run.targets_json or "{}")
         results = targets.get("results", {})
@@ -900,7 +915,7 @@ class AutoUpdateManager:
             run.detail = scrub_log(detail)
             run.finished_at = now_utc()
 
-            auto_update_policy.disable_policy_on_failure(session, run)
+            policy, should_notify_failure = auto_update_policy.record_run_outcome(session, run)
 
             action = "stack.auto_update" if run.source == "auto" else "stack.update_run"
             session.add(AuditLog(
@@ -912,7 +927,8 @@ class AutoUpdateManager:
                 detail=f"request_id={run.request_id}; run_id={run.id}; attempts={run.attempts}; stage={run.stage}\n{run.detail}\n{run.log_tail}",
             ))
 
-            if run.source == "auto" and status != "skipped":
+            should_notify = status == "success" or should_notify_failure
+            if run.source == "auto" and status != "skipped" and should_notify:
                 config = notify_settings(session)
                 if all(config.get(key) for key in NOTIFY_KEYS):
                     label = {"success": "成功", "partial": "部分成功", "failed": "失败", "uncertain": "结果未确认"}[status]
@@ -924,7 +940,7 @@ class AutoUpdateManager:
                         "event_type": "fleetge.stack.auto_update",
                         "event_key": f"fleetge:auto-update:{run.id}:{status}:{run.started_at.isoformat()}",
                         "title": self._notification_title(run, label),
-                        "content": self._notification_content(run),
+                        "content": self._notification_content(run, policy),
                         "level": "info" if status == "success" else "warning",
                         "recipients": [run.notify_recipient],
                         "message_type": "text",

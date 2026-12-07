@@ -9,6 +9,7 @@ from app.database import engine
 from app.models import AuditLog, AutoUpdateRun
 from app.schemas import UpdateRunBatch, UpdateRunList, UpdateRunSubmitRequest
 from app.services.agent_client import AgentClient
+from app.services import auto_update_policy
 from app.services.auto_update import (
     UpdateRunError,
     auto_update_manager,
@@ -81,6 +82,10 @@ async def get_auto_update(host_id: str, stack_name: str):
         ).order_by(AutoUpdateRun.id.desc())).first()
     return {
         "enabled": policy.enabled, "reason": policy.reason,
+        "state": auto_update_policy.policy_state(policy),
+        "consecutive_failures": policy.consecutive_failures,
+        "cooldown_until": policy.cooldown_until,
+        "skipped_version": bool(policy.skipped_target_key),
         "unavailable_reason": await unavailable_reason(snap, stack),
         "last_run": None if not run else {
             "status": run.status, "attempts": run.attempts, "stage": run.stage,
@@ -101,7 +106,14 @@ async def update_auto_update(host_id: str, stack_name: str, payload: AutoUpdateR
     with Session(engine) as session:
         session.add(AuditLog(user=username, action="stack.auto_update.configure", host_id=host_id, stack_name=stack_name, result="success", detail=f"enabled={payload.enabled}", ip_address=request.client.host if request.client else None))
         session.commit()
-    return {"enabled": policy.enabled, "reason": policy.reason}
+    return {
+        "enabled": policy.enabled,
+        "reason": policy.reason,
+        "state": auto_update_policy.policy_state(policy),
+        "consecutive_failures": policy.consecutive_failures,
+        "cooldown_until": policy.cooldown_until,
+        "skipped_version": bool(policy.skipped_target_key),
+    }
 
 
 @router.post("/hosts/{host_id}/update-runs", response_model=UpdateRunBatch, status_code=status.HTTP_202_ACCEPTED)

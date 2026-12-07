@@ -215,6 +215,7 @@ class StackSummary(BaseModel):
     management_status: str = "managed"  # managed | deployed | file-only | unmanaged
     auto_update_enabled: bool = False
     auto_update_reason: str = ""
+    auto_update_state: str = "idle"
     title: Optional[str] = None
     app_url: Optional[str] = None
     group: Optional[str] = None

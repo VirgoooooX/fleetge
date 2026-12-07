@@ -62,6 +62,13 @@ _LEGACY_ADDED_COLUMNS = {
         "targets_json": "TEXT NOT NULL DEFAULT '{}'",
         "agent_job_id": "TEXT",
     },
+    "stack_auto_update": {
+        "failed_target_key": "TEXT NOT NULL DEFAULT ''",
+        "skipped_target_key": "TEXT NOT NULL DEFAULT ''",
+        "consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
+        "cooldown_until": "TIMESTAMP",
+        "last_notified_target_key": "TEXT NOT NULL DEFAULT ''",
+    },
     "enrollment_invite": {
         "agent_public_host": "TEXT DEFAULT ''",
         "location_payload": "TEXT",

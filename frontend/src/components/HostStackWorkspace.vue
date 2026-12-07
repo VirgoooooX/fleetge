@@ -90,7 +90,11 @@
                 >
                   {{ managementStatusLabel(stack.management_status) }}
                 </span>
-                <span v-if="stack.auto_update_enabled" class="management-pill auto-update-pill">{{ t('autoUpdate.badge') }}</span>
+                <span
+                  v-if="stack.auto_update_enabled"
+                  :class="['management-pill', 'auto-update-pill', { 'auto-update-pill--warn': stack.auto_update_state === 'skipped' || stack.auto_update_state === 'backoff' }]"
+                  :title="stack.auto_update_reason || undefined"
+                >{{ stack.auto_update_state === 'skipped' ? t('autoUpdate.badgeSkipped') : stack.auto_update_state === 'backoff' ? t('autoUpdate.badgeBackoff') : t('autoUpdate.badge') }}</span>
                 <UpdateBadge v-if="stackUpdateStatus(stack)" :status="stackUpdateStatus(stack)!" />
               </span>
             </span>
@@ -163,7 +167,11 @@
                   >
                     {{ managementStatusLabel(stack.management_status) }}
                   </span>
-                  <span v-if="stack.auto_update_enabled" class="management-pill auto-update-pill">{{ t('autoUpdate.badge') }}</span>
+                  <span
+                    v-if="stack.auto_update_enabled"
+                    :class="['management-pill', 'auto-update-pill', { 'auto-update-pill--warn': stack.auto_update_state === 'skipped' || stack.auto_update_state === 'backoff' }]"
+                    :title="stack.auto_update_reason || undefined"
+                  >{{ stack.auto_update_state === 'skipped' ? t('autoUpdate.badgeSkipped') : stack.auto_update_state === 'backoff' ? t('autoUpdate.badgeBackoff') : t('autoUpdate.badge') }}</span>
                   <UpdateBadge v-if="stackUpdateStatus(stack)" :status="stackUpdateStatus(stack)!" />
                 </span>
               </div>
@@ -2360,6 +2368,12 @@ onUnmounted(() => {
   border-color: color-mix(in srgb, var(--accent-cyan) 25%, transparent);
   background: color-mix(in srgb, var(--accent-cyan) 8%, transparent);
   color: var(--accent-cyan);
+}
+
+.auto-update-pill--warn {
+  border-color: color-mix(in srgb, var(--accent-amber, #d97706) 30%, transparent);
+  background: color-mix(in srgb, var(--accent-amber, #d97706) 10%, transparent);
+  color: var(--accent-amber, #d97706);
 }
 
 .management-unmanaged {

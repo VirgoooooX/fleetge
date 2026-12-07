@@ -128,6 +128,11 @@ class StackAutoUpdate(SQLModel, table=True):
     stack_name: str
     enabled: bool = False
     reason: str = ""
+    failed_target_key: str = ""
+    skipped_target_key: str = ""
+    consecutive_failures: int = 0
+    cooldown_until: Optional[datetime] = None
+    last_notified_target_key: str = ""
 
 
 class AutoUpdateRun(SQLModel, table=True):

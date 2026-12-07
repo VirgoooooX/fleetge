@@ -17,9 +17,15 @@ export interface ComposeDeployPayload {
   isAdd: boolean;
 }
 
+export type AutoUpdatePolicyState = "idle" | "backoff" | "skipped";
+
 export interface AutoUpdateState {
   enabled: boolean;
   reason: string;
+  state?: AutoUpdatePolicyState;
+  consecutive_failures?: number;
+  cooldown_until?: string | null;
+  skipped_version?: boolean;
   unavailable_reason: string;
 }
 
@@ -54,7 +60,7 @@ export function fetchStackAutoUpdate(hostId: string, stackName: string, signal?:
 }
 
 export function saveStackAutoUpdate(hostId: string, stackName: string, enabled: boolean) {
-  return apiClient.put<Pick<AutoUpdateState, "enabled" | "reason">>(
+  return apiClient.put<Pick<AutoUpdateState, "enabled" | "reason" | "state" | "consecutive_failures" | "cooldown_until" | "skipped_version">>(
     `${stackPath(hostId, stackName)}/auto-update`,
     { enabled },
   );

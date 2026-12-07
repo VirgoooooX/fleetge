@@ -2,6 +2,10 @@
   <el-tooltip :content="tooltip" placement="top">
     <div class="auto-update-setting">
       <span class="auto-update-caption">{{ t('autoUpdate.label') }}</span>
+      <span
+        v-if="statusBadge"
+        class="auto-update-status-tag"
+      >{{ statusBadge }}</span>
       <el-switch
         class="auto-update-switch"
         size="small"
@@ -30,7 +34,26 @@ const saving = ref(false);
 let timer: ReturnType<typeof setInterval> | undefined;
 let revision = 0;
 let request: AbortController | null = null;
-const tooltip = computed(() => error.value || state.value?.reason || state.value?.unavailable_reason || t('autoUpdate.label'));
+const statusBadge = computed(() => {
+  if (!state.value?.enabled) return '';
+  if (state.value.state === 'skipped') return t('autoUpdate.badgeSkipped');
+  if (state.value.state === 'backoff') return t('autoUpdate.badgeBackoff');
+  return '';
+});
+const tooltip = computed(() => {
+  if (error.value) return error.value;
+  if (state.value?.enabled && state.value.state === 'skipped') {
+    return state.value.reason
+      ? t('autoUpdate.skippedTooltipWithReason', { reason: state.value.reason })
+      : t('autoUpdate.skippedTooltip');
+  }
+  if (state.value?.enabled && state.value.state === 'backoff') {
+    return state.value.reason
+      ? t('autoUpdate.backoffTooltipWithReason', { reason: state.value.reason })
+      : t('autoUpdate.backoffTooltip');
+  }
+  return state.value?.reason || state.value?.unavailable_reason || t('autoUpdate.label');
+});
 
 function cancelLoad() {
   request?.abort();
@@ -45,7 +68,7 @@ async function load() {
   try {
     const { data } = await fetchStackAutoUpdate(props.hostId, props.stackName, controller.signal);
     if (current !== revision || request !== controller) return;
-    if (state.value && state.value.enabled !== data.enabled) emit('refresh');
+    if (state.value && (state.value.enabled !== data.enabled || state.value.state !== data.state)) emit('refresh');
     state.value = data;
     error.value = '';
   } catch (err) {
@@ -114,6 +137,17 @@ onUnmounted(() => {
   color: var(--text-secondary);
   font-size: var(--text-sm);
   font-weight: 600;
+  white-space: nowrap;
+}
+.auto-update-status-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-amber, #d97706) 30%, transparent);
+  background: color-mix(in srgb, var(--accent-amber, #d97706) 10%, transparent);
+  color: var(--accent-amber, #d97706);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 16px;
   white-space: nowrap;
 }
 .auto-update-switch {

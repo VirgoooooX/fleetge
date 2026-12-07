@@ -132,7 +132,11 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.snapshots.verify_update_targets.side_effect = verify
         await self.run_update()
         self.assertEqual(self.run_record().status, "uncertain")
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 1)
+        self.assertIsNotNone(policy.cooldown_until)
+        self.assertEqual(policy.skipped_target_key, "")
 
     async def test_latest_cache_is_not_a_substitute_for_health_verification(self):
         async def verify(*args, **kwargs):
@@ -141,7 +145,9 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.snapshots.verify_update_targets.side_effect = verify
         await self.run_update()
         self.assertEqual(self.run_record().status, "failed")
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertNotEqual(policy.skipped_target_key, "")
 
     async def test_incomplete_agent_evidence_cannot_report_success(self):
         for result in ({"success": True, "stage": "up", "up_executed": True},
@@ -200,20 +206,26 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         after = frames[-1][0]
         self.assertEqual(self.manager.read_run_output(run.id, after), [])
 
-    async def test_two_pull_failures_pause(self):
+    async def test_two_pull_failures_enter_backoff_without_disabling(self):
         self.manager.execute.return_value = ({"success": False, "stage": "pull"}, "registry failed")
         await self.run_update()
         self.assertEqual(self.manager.execute.await_count, 2)
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 1)
+        self.assertIsNotNone(policy.cooldown_until)
+        self.assertEqual(policy.skipped_target_key, "")
         self.assertEqual(self.run_record().status, "failed")
         self.snapshots.verify_update_targets.assert_not_awaited()
 
-    async def test_up_failure_is_not_retried(self):
+    async def test_up_failure_skips_version_without_disabling(self):
         self.manager.execute.return_value = ({"success": False, "stage": "up"}, "up failed")
         await self.run_update()
         self.manager.execute.assert_awaited_once()
         self.sleep.assert_not_awaited()
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertNotEqual(policy.skipped_target_key, "")
 
     async def test_legacy_failure_without_stage_is_not_retried(self):
         self.manager.execute.return_value = ({"success": False}, "unknown")
@@ -221,12 +233,16 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.manager.execute.assert_awaited_once()
         self.assertEqual(self.run_record().status, "failed")
 
-    async def test_connection_loss_pauses_as_uncertain_without_replay(self):
+    async def test_connection_loss_enters_backoff_as_uncertain_without_replay(self):
         self.manager.execute.return_value = ({"success": False, "interrupted": True}, "")
         await self.run_update()
         self.manager.execute.assert_awaited_once()
         self.assertEqual(self.run_record().status, "uncertain")
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 1)
+        self.assertIsNotNone(policy.cooldown_until)
+        self.assertEqual(policy.skipped_target_key, "")
 
     async def test_failed_verification_pauses_despite_command_success(self):
         self.snapshots.verify_update_targets.return_value = ("failed", "container is restarting")
@@ -272,8 +288,87 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.start()
         await self.manager.stop()
         self.assertEqual(self.run_record().status, "uncertain")
-        self.assertFalse(module.stack_policy("nas", "app").enabled)
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 1)
+        self.assertIsNotNone(policy.cooldown_until)
         self.manager.execute.assert_not_awaited()
+
+    async def test_transient_failures_backoff_then_skip_and_auto_heal_on_new_digest(self):
+        from datetime import timedelta
+        module.save_notify_settings("http://notify", "person_1", "nfy_testkey")
+        self.manager.started = True
+        self.manager._start_worker = MagicMock()
+        self.manager.execute.return_value = ({"success": False, "stage": "pull"}, "registry hiccup")
+
+        # 1st transient failure: enters backoff, notifies once
+        await self.run_update()
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 1)
+        self.assertIsNotNone(policy.cooldown_until)
+        self.assertEqual(policy.skipped_target_key, "")
+        self.assertEqual(self.run_record().notify_status, "pending")
+
+        # While in cooldown, enqueue is suppressed
+        self.manager.enqueue("nas", ["example/app:latest"])
+        self.assertNotIn("nas", self.manager.pending)
+
+        # After cooldown expires, enqueue is allowed
+        with Session(self.engine) as session:
+            row = session.exec(select(StackAutoUpdate)).first()
+            row.cooldown_until = module.now_utc() - timedelta(seconds=1)
+            session.add(row)
+            session.commit()
+        self.manager.enqueue("nas", ["example/app:latest"])
+        self.assertIn("app", self.manager.pending.get("nas", {}))
+        self.manager.pending.clear()
+        with Session(self.engine) as session:
+            for r in session.exec(select(AutoUpdateRun).where(AutoUpdateRun.status == "queued")).all():
+                r.status = "skipped"
+                session.add(r)
+            session.commit()
+
+        # 2nd and 3rd transient failures for same digest: no duplicate notification, 3rd enters skipped
+        await self.run_update()
+        self.assertEqual(self.run_record().notify_status, "none")
+        await self.run_update()
+        self.assertEqual(self.run_record().notify_status, "none")
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.consecutive_failures, 3)
+        self.assertNotEqual(policy.skipped_target_key, "")
+
+        # Same digest is skipped on enqueue
+        self.manager.enqueue("nas", ["example/app:latest"])
+        self.assertNotIn("nas", self.manager.pending)
+
+        # New upstream digest auto-heals and enqueues
+        self.snap.update_check_results[0].registry_config_digest = "sha256:brand-new"
+        self.manager.enqueue("nas", ["example/app:latest"])
+        self.assertIn("app", self.manager.pending.get("nas", {}))
+        healed = module.stack_policy("nas", "app")
+        self.assertTrue(healed.enabled)
+        self.assertEqual(healed.skipped_target_key, "")
+        self.assertEqual(healed.consecutive_failures, 0)
+
+    async def test_manual_update_success_clears_skipped_version(self):
+        self.manager.execute.return_value = ({"success": False, "stage": "up"}, "up failed")
+        await self.run_update()
+        self.assertNotEqual(module.stack_policy("nas", "app").skipped_target_key, "")
+
+        with Session(self.engine) as session:
+            manual_run = AutoUpdateRun(host_id="nas", stack_name="app", source="manual", status="running")
+            session.add(manual_run)
+            session.commit()
+            session.refresh(manual_run)
+            manual_id = manual_run.id
+        self.manager.finish(manual_id, "success", "manual ok")
+        policy = module.stack_policy("nas", "app")
+        self.assertTrue(policy.enabled)
+        self.assertEqual(policy.skipped_target_key, "")
+        self.assertEqual(policy.consecutive_failures, 0)
+        self.assertEqual(policy.reason, "")
 
     async def test_local_image_failure_does_not_block_database_update(self):
         local = self.snap.containers[0].model_copy(update={
@@ -510,7 +605,7 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
         await self.run_update()
         payload = json.loads(self.run_record().notify_payload)
         self.assertEqual(payload["title"], "【Fleetge】更新部分成功｜app / app + db")
-        self.assertEqual(payload["content"], "nas · app 成功 / db 失败 · 自动更新已暂停，请在 Fleetge 查看记录并处理")
+        self.assertEqual(payload["content"], "nas · app 成功 / db 失败 · 已跳过当前版本，将在新版本发布后恢复自动更新")
 
     async def test_multiple_successful_services_share_one_notification(self):
         module.save_notify_settings("http://notify", "person_1", "nfy_testkey")

@@ -212,6 +212,7 @@ export interface StackSummary {
   management_status?: string;
   auto_update_enabled?: boolean;
   auto_update_reason?: string;
+  auto_update_state?: "idle" | "backoff" | "skipped";
   app_url?: string;
 }
 
