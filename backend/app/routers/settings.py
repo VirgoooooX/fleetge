@@ -15,6 +15,12 @@ from app.schemas import (
     SettingsUpdateRequest,
 )
 from app.services.audit_service import write_audit_log as _write_audit_log
+from app.services.auto_prune import (
+    auto_prune_manager,
+    get_auto_prune_settings,
+    list_auto_prune_states,
+    save_auto_prune_settings,
+)
 from app.services.host_monitor import (
     host_monitor_alerts_enabled,
     host_monitor_manager,
@@ -36,6 +42,13 @@ logger = logging.getLogger(__name__)
 
 class GlobalEnvUpdateRequest(BaseModel):
     content: str = ""
+
+
+class AutoPruneSettingsUpdateRequest(BaseModel):
+    enabled: bool = False
+    interval_days: int = 7
+    disk_threshold_percent: int = 85
+    cooldown_hours: int = 24
 
 router = APIRouter(
     prefix="/api/admin",
@@ -262,6 +275,52 @@ async def update_settings(
             host_monitor_manager.wake()
 
     return await get_settings_list()
+
+
+@router.get("/auto-prune")
+async def get_auto_prune_config():
+    """Return global Docker auto-prune settings and per-host run status."""
+    return {
+        **get_auto_prune_settings(),
+        "states": list_auto_prune_states(),
+    }
+
+
+@router.put("/auto-prune")
+async def update_auto_prune_config(
+    payload: AutoPruneSettingsUpdateRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+    username: str = Depends(require_admin),
+):
+    """Update global Docker auto-prune settings."""
+    try:
+        saved = save_auto_prune_settings(
+            enabled=payload.enabled,
+            interval_days=payload.interval_days,
+            disk_threshold_percent=payload.disk_threshold_percent,
+            cooldown_hours=payload.cooldown_hours,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _write_audit_log(
+        session,
+        username,
+        "docker.auto_prune.configure",
+        "",
+        "success",
+        (
+            f"enabled={saved['enabled']}, interval_days={saved['interval_days']}, "
+            f"disk_threshold_percent={saved['disk_threshold_percent']}, cooldown_hours={saved['cooldown_hours']}"
+        ),
+        resolve_request_source_ip(request),
+    )
+    session.commit()
+    auto_prune_manager.wake()
+    return {
+        **saved,
+        "states": list_auto_prune_states(),
+    }
 
 
 @router.get("/host-monitor-alerts")

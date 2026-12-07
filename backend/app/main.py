@@ -19,6 +19,7 @@ from app.routers import subscriptions
 from app.services.snapshot import snapshot_manager
 from app.services.enrollment_service import enrollment_monitor
 from app.services.auto_update import auto_update_manager
+from app.services.auto_prune import auto_prune_manager
 from app.services.billing_service import billing_alert_manager
 from app.services.host_monitor import host_monitor_manager
 from app.routers import auto_updates
@@ -54,6 +55,8 @@ async def lifespan(app: FastAPI):
         await billing_alert_manager.start()
         shutdown.push_async_callback(host_monitor_manager.stop)
         await host_monitor_manager.start()
+        shutdown.push_async_callback(auto_prune_manager.stop)
+        await auto_prune_manager.start()
         try:
             yield
         finally:

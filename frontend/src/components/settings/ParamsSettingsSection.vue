@@ -187,6 +187,7 @@
         </div>
       </div>
     </div>
+    <AutoPruneSettings />
     <NotifyHubSettings />
   </section>
 </template>
@@ -197,6 +198,7 @@ import { useI18n } from "vue-i18n";
 import { ElMessage, type FormInstance, type FormRules } from "element-plus";
 import { apiErrorMessage } from "@/api/errors";
 import { useSettingsStore } from "@/stores/settings";
+import AutoPruneSettings from "@/components/AutoPruneSettings.vue";
 import NotifyHubSettings from "@/components/NotifyHubSettings.vue";
 import { useTheme } from "@/composables/useTheme";
 

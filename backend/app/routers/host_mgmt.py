@@ -15,7 +15,7 @@ from sqlmodel import Session, select, delete
 from app.auth.handler import require_admin
 from app.database import get_session, engine
 from app.models import (
-    AutoUpdateRun, HostBillingAlertState, HostConfig, HostSubscription,
+    AutoUpdateRun, HostAutoPruneState, HostBillingAlertState, HostConfig, HostSubscription,
     HostTrafficBucket, HostTrafficCursor, HostTrafficDaily, ImageUpdateCache, StackAutoUpdate,
 )
 from app.time_utils import utc_now
@@ -315,7 +315,7 @@ async def delete_host(
     if not host:
         raise HTTPException(status_code=404, detail=f"Host '{host_id}' not found")
 
-    for model in (ImageUpdateCache, HostBillingAlertState, HostSubscription,
+    for model in (ImageUpdateCache, HostAutoPruneState, HostBillingAlertState, HostSubscription,
                   HostTrafficBucket, HostTrafficCursor, HostTrafficDaily, StackAutoUpdate):
         session.exec(delete(model).where(model.host_id == host_id))
     for run in session.exec(select(AutoUpdateRun).where(

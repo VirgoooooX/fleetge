@@ -135,6 +135,20 @@ class StackAutoUpdate(SQLModel, table=True):
     last_notified_target_key: str = ""
 
 
+class HostAutoPruneState(SQLModel, table=True):
+    __tablename__ = "host_auto_prune_state"
+
+    host_id: str = Field(primary_key=True)
+    last_pruned_at: Optional[datetime] = None
+    last_trigger: str = ""
+    last_status: str = ""
+    last_detail: str = ""
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column_kwargs={"onupdate": lambda: datetime.now(timezone.utc)},
+    )
+
+
 class AutoUpdateRun(SQLModel, table=True):
     __tablename__ = "auto_update_run"
     __table_args__ = (

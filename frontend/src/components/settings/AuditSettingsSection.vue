@@ -141,6 +141,8 @@ const auditActionKeys: Record<string, string> = {
   "stack.auto_update": "audit.action.autoUpdate",
   "stack.auto_update.configure": "audit.action.autoUpdateConfigure",
   "stack.auto_update.notify": "audit.action.autoUpdateNotify",
+  "docker.auto_prune": "audit.action.dockerAutoPrune",
+  "docker.auto_prune.configure": "audit.action.dockerAutoPruneConfigure",
   "notifyhub.configure": "audit.action.notifyHubConfigure",
   "stack.start": "audit.action.stack.start",
   "stack.stop": "audit.action.stack.stop",

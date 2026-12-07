@@ -18,6 +18,7 @@ declare module 'vue' {
     AppShell: typeof import('./components/AppShell.vue')['default']
     AppTile: typeof import('./components/apps/AppTile.vue')['default']
     AuditSettingsSection: typeof import('./components/settings/AuditSettingsSection.vue')['default']
+    AutoPruneSettings: typeof import('./components/AutoPruneSettings.vue')['default']
     AutoUpdateControl: typeof import('./components/AutoUpdateControl.vue')['default']
     ComposeDrawer: typeof import('./components/ComposeDrawer.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
