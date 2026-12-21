@@ -47,7 +47,8 @@ from app.services.update_check import MANIFEST_MEDIA_TYPES, _extract_local_diges
 
 logger = logging.getLogger(__name__)
 
-VISIBLE_UPDATE_STATUSES = {"up_to_date", "updatable"}
+IGNORED_UPDATE_STATUS = "ignored"
+VISIBLE_UPDATE_STATUSES = {"up_to_date", "updatable", IGNORED_UPDATE_STATUS}
 FAILED_UPDATE_STATUSES = {"needs_auth", "check_failed", "rate_limited"}
 FAILED_UPDATE_RECHECK_INTERVAL_SECONDS = 900
 PENDING_UPDATE_STATUS = "pending_update"
@@ -516,6 +517,8 @@ class SnapshotManager:
         """Keep a shared image tag actionable while any instance is still old."""
         results = {result.image: result for result in snap.update_check_results}
         for image, status in list(snap.update_results.items()):
+            if status == IGNORED_UPDATE_STATUS:
+                continue
             result = results.get(image)
             if result is None:
                 continue
@@ -587,6 +590,74 @@ class SnapshotManager:
             snap.update_results[image] = result.status
         snap.update_count = sum(1 for status in snap.update_results.values() if status == "updatable")
 
+
+    def set_image_update_ignored(self, host_id: str, image: str, ignored: bool) -> bool:
+        """Persist whether update checks are skipped for one (host_id, image).
+
+        Returns True when the persisted ignore state changed.
+        """
+        normalized_image = image.strip()
+        now = _utc_now()
+        changed = False
+        with Session(engine) as session:
+            existing = session.exec(
+                select(ImageUpdateCache).where(
+                    ImageUpdateCache.host_id == host_id,
+                    ImageUpdateCache.image == normalized_image,
+                )
+            ).first()
+            if ignored:
+                changed = existing is None or existing.status != IGNORED_UPDATE_STATUS
+                if existing is None:
+                    existing = ImageUpdateCache(
+                        host_id=host_id,
+                        image=normalized_image,
+                        status=IGNORED_UPDATE_STATUS,
+                        checked_at=now,
+                        updated_at=now,
+                    )
+                else:
+                    existing.status = IGNORED_UPDATE_STATUS
+                    existing.current_digest = None
+                    existing.registry_digest = None
+                    existing.registry_name = None
+                    existing.platform = None
+                    existing.registry_index_digest = None
+                    existing.registry_manifest_digest = None
+                    existing.registry_config_digest = None
+                    existing.identity_error = None
+                    existing.http_status = None
+                    existing.matched_field = None
+                    existing.retry_after = None
+                    existing.pending_current_digest = None
+                    existing.pending_registry_digest = None
+                    existing.pending_platform = None
+                    existing.pending_matched_field = None
+                    existing.pending_detected_at = None
+                    existing.failure_count = 0
+                    existing.last_failure_status = None
+                    existing.last_failure_http_status = None
+                    existing.last_failure_retry_after = None
+                    existing.last_failure_at = None
+                    existing.checked_at = now
+                    existing.updated_at = now
+                session.add(existing)
+            elif existing is not None and existing.status == IGNORED_UPDATE_STATUS:
+                session.delete(existing)
+                changed = True
+            session.commit()
+            rows = session.exec(
+                select(ImageUpdateCache).where(ImageUpdateCache.host_id == host_id)
+            ).all()
+
+        if ignored and host_id in self._pending_update_checks:
+            self._pending_update_checks[host_id].discard(normalized_image)
+
+        snap = self._snapshots.get(host_id)
+        if snap is not None:
+            current_images = {c.image for c in snap.containers if c.image}
+            self._apply_update_cache_rows_to_snapshot(snap, rows, current_images)
+        return changed
 
     def persist_update_check_results(
         self,
@@ -1966,6 +2037,8 @@ class SnapshotManager:
         interval: timedelta,
         force: bool,
     ) -> bool:
+        if row is not None and row.status == IGNORED_UPDATE_STATUS:
+            return False
         if force or row is None:
             return True
         pending_detected_at = _as_utc(row.pending_detected_at)
@@ -2026,6 +2099,9 @@ class SnapshotManager:
                 and _same_digest(row.pending_registry_digest, result.registry_digest)
                 and (row.pending_platform or "") == (result.platform or "")
             )
+
+        if existing is not None and existing.status == IGNORED_UPDATE_STATUS:
+            return existing
 
         if existing is None:
             existing = ImageUpdateCache(
@@ -2169,7 +2245,7 @@ class SnapshotManager:
 
         def identity_type_changed(image_ref: str, info: dict) -> bool:
             row = rows_by_image.get(image_ref)
-            if row is None or row.status in FAILED_UPDATE_STATUSES or row.last_failure_status in FAILED_UPDATE_STATUSES:
+            if row is None or row.status == IGNORED_UPDATE_STATUS or row.status in FAILED_UPDATE_STATUSES or row.last_failure_status in FAILED_UPDATE_STATUSES:
                 return False
             target = row.registry_config_digest if info["local_image_id"] else (
                 row.registry_manifest_digest if info["local_manifest_digest"] else None
@@ -2186,9 +2262,12 @@ class SnapshotManager:
             )
             for image_ref, info in merged_refs.items()
             if (
-                image_ref in refresh_images if refresh_images is not None
-                else (self._is_update_cache_due(rows_by_image.get(image_ref), now, interval, force)
-                      or identity_type_changed(image_ref, info))
+                (rows_by_image.get(image_ref) is None or rows_by_image[image_ref].status != IGNORED_UPDATE_STATUS)
+                and (
+                    image_ref in refresh_images if refresh_images is not None
+                    else (self._is_update_cache_due(rows_by_image.get(image_ref), now, interval, force)
+                          or identity_type_changed(image_ref, info))
+                )
             )
         ]
 

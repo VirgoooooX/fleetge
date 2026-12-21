@@ -46,6 +46,7 @@
         <el-option :label="t('update.status.rateLimited')" value="rate_limited" />
         <el-option :label="t('update.status.checkFailed')" value="check_failed" />
         <el-option :label="t('update.status.upToDate')" value="up_to_date" />
+        <el-option :label="t('update.status.ignored')" value="ignored" />
       </el-select>
       <el-button class="ui-button ui-button--muted" @click="openUpdatableApps">
         {{ t("settings.maintenance.openApps") }}
@@ -79,6 +80,20 @@
             <span class="digest-text">{{ shortenDigest(row.registry_digest) }}</span>
           </template>
         </el-table-column>
+        <el-table-column :label="t('update.ignore.label')" width="110" align="center">
+          <template #default="{ row }">
+            <el-tooltip :content="t('update.ignore.hint')" placement="top">
+              <el-switch
+                size="small"
+                :model-value="row.status === 'ignored'"
+                :loading="savingIgnoreKey === ignoreRowKey(row as UpdateResult)"
+                :disabled="savingIgnoreKey === ignoreRowKey(row as UpdateResult)"
+                :aria-label="t('update.ignore.label')"
+                @change="toggleIgnore(row as UpdateResult, Boolean($event))"
+              />
+            </el-tooltip>
+          </template>
+        </el-table-column>
       </el-table>
     </div>
     <el-empty v-else :description="t('updates.noResults')" />
@@ -89,7 +104,10 @@
 import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
+import { ElMessage } from "element-plus";
 import { RefreshCw, Search } from "@lucide/vue";
+import { setImageUpdateIgnored } from "@/api/hosts";
+import { apiErrorDetail } from "@/api/errors";
 import { useDashboardStore, type UpdateResult } from "@/stores/dashboard";
 import UpdateBadge from "@/components/UpdateBadge.vue";
 
@@ -100,6 +118,7 @@ const router = useRouter();
 const dashboardStore = useDashboardStore();
 
 const checkingUpdates = ref(false);
+const savingIgnoreKey = ref("");
 const updateSearch = ref("");
 const updateStatusFilter = ref("");
 
@@ -107,6 +126,7 @@ const visibleUpdateResults = computed(() =>
   (dashboardStore.updateResults || []).filter((item) =>
     item.status === "updatable"
     || item.status === "up_to_date"
+    || item.status === "ignored"
     || item.status === "needs_auth"
     || item.status === "rate_limited"
     || item.status === "check_failed"
@@ -128,6 +148,25 @@ const filteredUpdateResults = computed(() => {
 
 function displayStatus(item: UpdateResult) {
   return item.last_failure_status || item.status;
+}
+
+function ignoreRowKey(item: Pick<UpdateResult, "host_id" | "image">) {
+  return `${item.host_id}:${item.image}`;
+}
+
+async function toggleIgnore(item: UpdateResult, ignored: boolean) {
+  const key = ignoreRowKey(item);
+  if (savingIgnoreKey.value === key) return;
+  savingIgnoreKey.value = key;
+  try {
+    await setImageUpdateIgnored(item.host_id, item.image, ignored);
+    ElMessage.success(ignored ? t("update.ignore.savedOn") : t("update.ignore.savedOff"));
+    await dashboardStore.fetchUpdateChecks(true);
+  } catch (error) {
+    ElMessage.error(apiErrorDetail(error) || t("update.ignore.saveError"));
+  } finally {
+    if (savingIgnoreKey.value === key) savingIgnoreKey.value = "";
+  }
 }
 
 function shortenDigest(value?: string) {

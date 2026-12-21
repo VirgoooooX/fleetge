@@ -546,6 +546,26 @@
                     />
                   </div>
                 </div>
+                <!-- Skip Update Check Row -->
+                <div class="info-row ignore-update-row">
+                  <div class="info-row-left">
+                    <el-icon><BellOff /></el-icon>
+                    <span class="info-row-label">{{ t('update.ignore.label') }}</span>
+                  </div>
+                  <div class="info-row-right">
+                    <el-tooltip :content="t('update.ignore.hint')" placement="top">
+                      <el-switch
+                        class="ignore-update-switch"
+                        size="small"
+                        :model-value="isImageIgnored(selectedContainer.image)"
+                        :loading="ignoreSavingImage === selectedContainer.image"
+                        :disabled="ignoreSavingImage === selectedContainer.image"
+                        :aria-label="t('update.ignore.label')"
+                        @change="toggleIgnoreImage(selectedContainer.image, Boolean($event))"
+                      />
+                    </el-tooltip>
+                  </div>
+                </div>
                 <!-- ID Row -->
                 <div class="info-row id-row">
                   <div class="info-row-left">
@@ -889,6 +909,7 @@ import { computed, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   ArrowUp,
+  BellOff,
   Calendar,
   ChevronRight,
   Copy,
@@ -916,6 +937,7 @@ import { ElMessage } from "element-plus";
 import { isAxiosError } from "axios";
 import { useI18n } from "vue-i18n";
 import { composeRequestBody, fetchStackCompose, stackPath, stackRequestError, type ComposeDeployPayload } from "@/api/stacks";
+import { setImageUpdateIgnored } from "@/api/hosts";
 import { streamSse } from "@/api/sse";
 import { useConfirm } from "@/composables/useConfirm";
 import StatusIcon from "./StatusIcon.vue";
@@ -1251,6 +1273,33 @@ function onIconError(event: Event) {
   const img = event.target as HTMLImageElement;
   if (img) {
     img.style.display = "none";
+  }
+}
+
+const ignoreSavingImage = ref("");
+
+function isImageIgnored(image: string): boolean {
+  return props.updateStatuses[image] === "ignored";
+}
+
+async function toggleIgnoreImage(image: string, ignored: boolean) {
+  if (!image || ignoreSavingImage.value === image) return;
+  const hostId = props.hostId;
+  const revision = workspaceRevision;
+  ignoreSavingImage.value = image;
+  try {
+    await setImageUpdateIgnored(hostId, image, ignored);
+    if (revision !== workspaceRevision) return;
+    ElMessage.success(ignored ? t("update.ignore.savedOn") : t("update.ignore.savedOff"));
+    emit("check-updates");
+  } catch (error) {
+    if (revision === workspaceRevision) {
+      ElMessage.error(stackRequestError(error).detail || t("update.ignore.saveError"));
+    }
+  } finally {
+    if (revision === workspaceRevision && ignoreSavingImage.value === image) {
+      ignoreSavingImage.value = "";
+    }
   }
 }
 
@@ -3270,6 +3319,15 @@ onUnmounted(() => {
 
 .info-row:hover .row-copy-btn {
   opacity: 1;
+}
+
+.ignore-update-switch {
+  --el-switch-on-color: var(--text-secondary);
+  --el-switch-off-color: var(--border-strong);
+}
+
+.ignore-update-switch :deep(.el-switch__action) {
+  background: var(--surface-panel);
 }
 
 /* ── Ports Section ────────────────────────────────── */

@@ -551,7 +551,9 @@ class AutoUpdateManager:
                 continue
             result = checks.get(image)
             pending_allowed = bool(source == "bulk" and result and result.status == "pending_update")
-            if not result or result.status not in {"updatable", "up_to_date", "pending_update"} or result.last_failure_status:
+            if result and result.status == "ignored":
+                reason = "该镜像已设为不检测更新，已跳过自动/批量更新；如需升级请手动更新。"
+            elif not result or result.status not in {"updatable", "up_to_date", "pending_update"} or result.last_failure_status:
                 reason = f"镜像检测不可用（{getattr(result, 'last_failure_status', None) or getattr(result, 'status', 'unknown')}），请检查更新。"
             elif result.status == "pending_update" and not pending_allowed:
                 reason = "检测到新镜像，等待二次确认后自动更新；也可手动升级。"

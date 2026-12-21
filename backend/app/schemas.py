@@ -296,7 +296,27 @@ class UpdateCheckResult(BaseModel):
     last_failure_http_status: Optional[int] = None
     last_failure_retry_after: Optional[int] = None
     last_failure_at: Optional[datetime] = None
-    status: str  # up_to_date | updatable | needs_auth | check_failed | rate_limited
+    status: str  # up_to_date | updatable | needs_auth | check_failed | rate_limited | ignored
+
+
+class UpdateCheckIgnoreRequest(BaseModel):
+    image: str = Field(min_length=1, max_length=512)
+    ignored: bool
+
+    @field_validator("image")
+    @classmethod
+    def normalize_image(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("image must not be empty")
+        return value
+
+
+class UpdateCheckIgnoreResponse(BaseModel):
+    host_id: str
+    image: str
+    ignored: bool
+    status: Optional[str] = None
 
 
 class UpdateRunSubmitRequest(BaseModel):

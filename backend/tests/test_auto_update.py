@@ -871,3 +871,17 @@ class BulkUpdateExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items["s1"]["status"], "failed")
         self.assertEqual(items["s2"]["status"], "success")
         self.assertEqual(items["s3"]["status"], "success")
+
+    async def test_ignored_image_skipped_in_auto_and_bulk_but_selected_in_manual(self):
+        self.snap.update_results["img1:latest"] = "ignored"
+        self.snap.update_check_results = [UpdateCheckResult(
+            host_id="nas", image="img1:latest", status="ignored",
+        )]
+        for source in ("auto", "bulk"):
+            selected, skipped = self.manager._select_update_services(self.snap, "s1", source=source)
+            self.assertEqual(selected, {})
+            self.assertIn("不检测更新", skipped["app1"]["detail"])
+
+        selected, skipped = self.manager._select_update_services(self.snap, "s1", source="manual")
+        self.assertIn("app1", selected)
+        self.assertEqual(skipped, {})

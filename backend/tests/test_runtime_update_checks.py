@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, Session, create_engine, select
@@ -426,3 +426,112 @@ class RuntimeUpdateChecksTests(unittest.IsolatedAsyncioTestCase):
             }, not_before=1, wait_timeout=0)
         self.assertEqual(status, "failed")
         check.assert_not_awaited()
+
+    async def test_ignored_image_skips_checks_and_preserves_state_until_resumed(self):
+        now = datetime.now(timezone.utc)
+        sibling_image = "other:latest"
+        sibling = self.container("other", "sha256:other")
+        sibling.image = sibling_image
+        self.snap.containers.append(sibling)
+        with Session(self.engine) as session:
+            session.add(ImageUpdateCache(
+                host_id="nas",
+                image=self.image,
+                status="updatable",
+                current_digest="sha256:old",
+                registry_digest="sha256:remote",
+                registry_config_digest="sha256:remote",
+                platform="linux/amd64",
+                pending_registry_digest="sha256:remote",
+                failure_count=2,
+                last_failure_status="rate_limited",
+                checked_at=now,
+            ))
+            session.commit()
+
+        changed = self.manager.set_image_update_ignored("nas", self.image, True)
+        self.assertTrue(changed)
+        self.assertEqual(self.snap.update_results[self.image], "ignored")
+        self.assertEqual(self.snap.update_count, 0)
+        self.assertTrue(any(r.image == self.image and r.status == "ignored" for r in self.manager.get_update_check_results()))
+        self.assertTrue(any(r.image == self.image and r.status == "ignored" for r in self.manager.get_update_check_results(include_failures=True)))
+
+        with Session(self.engine) as session:
+            row = session.exec(select(ImageUpdateCache).where(ImageUpdateCache.image == self.image)).one()
+            self.assertEqual(row.status, "ignored")
+            self.assertIsNone(row.registry_digest)
+            self.assertIsNone(row.pending_registry_digest)
+            self.assertEqual(row.failure_count, 0)
+            self.assertIsNone(row.last_failure_status)
+
+        sibling_result = UpdateCheckResult(
+            host_id="nas", image=sibling_image, status="up_to_date",
+            current_digest="sha256:other", registry_digest="sha256:other",
+            registry_config_digest="sha256:other", platform="linux/amd64",
+        )
+        with patch.object(module, "run_update_check", new=AsyncMock(return_value=[sibling_result])) as check:
+            await self.manager._refresh_update_checks_for_snapshot(self.snap, force=True)
+        self.assertEqual([ref[0] for ref in check.await_args.args[1]], [sibling_image])
+
+        with patch.object(module, "run_update_check", new=AsyncMock()) as check:
+            await self.manager._refresh_update_checks_for_snapshot(self.snap, refresh_images={self.image})
+        check.assert_not_awaited()
+
+        self.manager._enforce_runtime_update_status(self.snap)
+        self.assertEqual(self.snap.update_results[self.image], "ignored")
+
+        self.manager.persist_update_check_results("nas", [
+            UpdateCheckResult(
+                host_id="nas", image=self.image, status="updatable",
+                current_digest="sha256:old", registry_digest="sha256:new",
+                registry_config_digest="sha256:new", platform="linux/amd64",
+            )
+        ])
+        self.assertEqual(self.snap.update_results[self.image], "ignored")
+
+        self.manager.refresh_host_docker = AsyncMock()
+        status, _ = await self.manager.verify_update_targets("nas", "new", {
+            "app": {"image": self.image, "image_id": "sha256:new", "platform": "linux/amd64", "container_count": 1},
+        }, not_before=1, wait_timeout=0, require_cached_target=False)
+        self.assertEqual(status, "success")
+        self.assertEqual(self.snap.update_results[self.image], "ignored")
+
+        self.assertTrue(self.manager.set_image_update_ignored("nas", self.image, False))
+        self.assertNotIn(self.image, self.snap.update_results)
+        with Session(self.engine) as session:
+            self.assertIsNone(session.exec(select(ImageUpdateCache).where(ImageUpdateCache.image == self.image)).first())
+
+    async def test_ignore_api_endpoint_toggles_state_and_schedules_recheck_on_resume(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.auth.handler import get_current_user
+        from app.database import get_session
+        from app.routers import updates as updates_router
+
+        app = FastAPI()
+        app.include_router(updates_router.router)
+        app.dependency_overrides[get_current_user] = lambda: "admin"
+
+        def override_session():
+            with Session(self.engine) as session:
+                yield session
+
+        app.dependency_overrides[get_session] = override_session
+        with patch.object(updates_router, "snapshot_manager", self.manager):
+            self.manager._schedule_update_checks = MagicMock()
+            with TestClient(app) as client:
+                on_resp = client.put("/api/hosts/nas/update-checks/ignore", json={"image": self.image, "ignored": True})
+                self.assertEqual(on_resp.status_code, 200)
+                self.assertEqual(on_resp.json()["status"], "ignored")
+                self.manager._schedule_update_checks.assert_not_called()
+
+                off_resp = client.put("/api/hosts/nas/update-checks/ignore", json={"image": self.image, "ignored": False})
+                self.assertEqual(off_resp.status_code, 200)
+                self.assertIsNone(off_resp.json()["status"])
+                self.manager._schedule_update_checks.assert_called_once_with("nas", self.snap, {self.image})
+
+                blank_resp = client.put("/api/hosts/nas/update-checks/ignore", json={"image": "   ", "ignored": True})
+                self.assertEqual(blank_resp.status_code, 422)
+
+                missing_resp = client.put("/api/hosts/missing/update-checks/ignore", json={"image": self.image, "ignored": True})
+                self.assertEqual(missing_resp.status_code, 404)

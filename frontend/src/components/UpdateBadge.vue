@@ -21,6 +21,7 @@ const label = computed(() => {
     needs_auth: "update.status.needsAuth",
     check_failed: "update.status.checkFailed",
     rate_limited: "update.status.rateLimited",
+    ignored: "update.status.ignored",
   };
   const key = keys[props.status];
   return key ? t(key as any) : props.status;
@@ -33,6 +34,7 @@ const statusClass = computed(() => {
     needs_auth: "warning",
     check_failed: "muted",
     rate_limited: "warning",
+    ignored: "muted",
   };
   return classes[props.status] || "muted";
 });
@@ -44,6 +46,7 @@ const hint = computed(() => {
     needs_auth: "update.hint.needsAuth",
     check_failed: "update.hint.checkFailed",
     rate_limited: "update.hint.rateLimited",
+    ignored: "update.hint.ignored",
   };
   const key = keys[props.status];
   return key ? t(key as any) : props.status;
