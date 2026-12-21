@@ -3125,6 +3125,10 @@ onUnmounted(() => {
   padding-right: 4px;
 }
 
+.container-detail-panel > * {
+  flex-shrink: 0;
+}
+
 /* ── Stats Dashboard ────────────────────────────── */
 
 .stats-dashboard {
@@ -3253,6 +3257,7 @@ onUnmounted(() => {
 .info-card-list {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 1px;
   border-radius: 12px;
   background: var(--border-subtle);
@@ -3265,6 +3270,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
   padding: 11px 14px;
   background: var(--surface-panel);
   transition: background-color 0.2s;
